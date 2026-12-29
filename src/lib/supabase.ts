@@ -1,17 +1,16 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
-function readEnv(key: string): string {
-  try {
-    const env = (import.meta as unknown as { env?: Record<string, string | undefined> })
-      .env;
-    return (env?.[key] || '').trim();
-  } catch {
-    return '';
-  }
-}
+const SUPABASE_URL = (
+  import.meta.env.VITE_SUPABASE_URL ||
+  import.meta.env.NEXT_PUBLIC_SUPABASE_URL ||
+  ''
+).trim();
 
-const SUPABASE_URL = readEnv('VITE_SUPABASE_URL');
-const SUPABASE_ANON_KEY = readEnv('VITE_SUPABASE_ANON_KEY');
+const SUPABASE_ANON_KEY = (
+  import.meta.env.VITE_SUPABASE_ANON_KEY ||
+  import.meta.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+  ''
+).trim();
 
 export interface SupabaseConfigStatus {
   configured: boolean;
@@ -35,7 +34,7 @@ export function getSupabaseConfigStatus(): SupabaseConfigStatus {
       urlPresent: false,
       keyPresent: false,
       error:
-        'Missing VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in environment configuration.',
+        'Missing Supabase URL (VITE_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_URL) and anon key (VITE_SUPABASE_ANON_KEY or NEXT_PUBLIC_SUPABASE_ANON_KEY) in environment configuration.',
     };
   }
   if (!urlValid) {
@@ -44,7 +43,7 @@ export function getSupabaseConfigStatus(): SupabaseConfigStatus {
       urlPresent: false,
       keyPresent: true,
       error:
-        'Missing or invalid VITE_SUPABASE_URL (expected https://<project-ref>.supabase.co).',
+        'Missing or invalid VITE_SUPABASE_URL / NEXT_PUBLIC_SUPABASE_URL (expected https://<project-ref>.supabase.co).',
     };
   }
   if (!keyValid) {
@@ -52,7 +51,8 @@ export function getSupabaseConfigStatus(): SupabaseConfigStatus {
       configured: false,
       urlPresent: true,
       keyPresent: false,
-      error: 'Missing VITE_SUPABASE_ANON_KEY in environment configuration.',
+      error:
+        'Missing VITE_SUPABASE_ANON_KEY or NEXT_PUBLIC_SUPABASE_ANON_KEY in environment configuration.',
     };
   }
 
