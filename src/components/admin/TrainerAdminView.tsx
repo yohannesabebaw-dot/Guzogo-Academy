@@ -112,10 +112,13 @@ function computeTraineeSummary(st: LearnerState, modules: CourseModule[]) {
     passedPages === 0 &&
     totalAttemptsCount === 0 &&
     st.confirmedCompletionPages.length === 0;
+  const allCompleted =
+    (totalPages > 0 && passedPages >= totalPages) || Boolean(st.day15ExamResult?.passed);
 
   return {
     highestUnlocked,
     currentPageNumber: currentPageObj?.pageNumber || 1,
+    currentPageTitle: currentPageObj?.title || '',
     completedMods,
     passedPages,
     totalPages,
@@ -123,6 +126,12 @@ function computeTraineeSummary(st: LearnerState, modules: CourseModule[]) {
     avgScore,
     accountsReady,
     notStarted,
+    allCompleted,
+    progressState: allCompleted
+      ? 'Completed'
+      : notStarted
+      ? 'Not Started'
+      : 'In Progress',
     certStatus: st.day15ExamResult?.passed
       ? `Certified (${st.day15ExamResult.overallScore}%)`
       : st.day15ExamResult
@@ -144,7 +153,31 @@ function formatDateTime(iso?: string | null): string {
   if (!iso) return 'Never';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return 'Never';
-  return d.toLocaleString();
+  try {
+    const formatted = d.toLocaleString('en-US', {
+      timeZone: 'Africa/Addis_Ababa',
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+    return `${formatted} EAT`;
+  } catch {
+    return d.toLocaleString();
+  }
+}
+
+function formatRelativeAgo(iso?: string | null): string {
+  if (!iso) return '';
+  const ms = Date.now() - new Date(iso).getTime();
+  if (Number.isNaN(ms) || ms < 0) return '';
+  const mins = Math.floor(ms / 60000);
+  if (mins < 1) return 'Just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
 }
 
 export const TrainerAdminView: React.FC = () => {
@@ -191,7 +224,7 @@ export const TrainerAdminView: React.FC = () => {
 
   // Selected Trainee for drawer & certifications
   const [selectedTraineeEmail, setSelectedTraineeEmail] = useState<string>(
-    () => traineeUsers[0]?.email || 'trainee1@guzogo.com'
+    () => traineeUsers[0]?.email || ''
   );
   const [drawerTraineeEmail, setDrawerTraineeEmail] = useState<string | null>(null);
   const [studentStatusFilter, setStudentStatusFilter] = useState<'Active' | 'Inactive' | 'All'>('Active');
@@ -486,28 +519,42 @@ export const TrainerAdminView: React.FC = () => {
 
   const renderSyncPill = () => {
     const isRemote = syncStatus.mode === 'remote-active';
+    const errorCause = syncStatus.detail || syncStatus.label;
     return (
-      <span
-        title={syncStatus.detail || syncStatus.label}
-        className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border ${
-          isRemote
-            ? 'bg-brand-yellow-soft border-brand-yellow text-brand-blue'
-            : syncStatus.mode === 'remote-error'
-            ? 'bg-brand-blue text-brand-yellow border-brand-blue'
-            : 'bg-brand-blue-tint border-brand-border text-brand-muted'
-        }`}
-      >
-        {isRemote ? (
-          <Cloud className="w-3.5 h-3.5" />
-        ) : (
-          <CloudOff className="w-3.5 h-3.5" />
-        )}
-        <span>
-          {isRemote
-            ? 'Live Cross-Device Sync: Connected'
-            : "Local Browser Only — Connect Supabase to view other devices' trainees"}
+      <div className="inline-flex flex-wrap items-center gap-2">
+        <span
+          title={errorCause}
+          className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-bold border ${
+            isRemote
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-900'
+              : 'bg-brand-blue text-brand-yellow border-brand-blue'
+          }`}
+        >
+          {isRemote ? (
+            <>
+              <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+              <Cloud className="w-3.5 h-3.5 text-emerald-700" />
+              <span>Live Supabase Sync: Connected</span>
+            </>
+          ) : (
+            <>
+              <CloudOff className="w-3.5 h-3.5 shrink-0" />
+              <span>{errorCause}</span>
+            </>
+          )}
         </span>
-      </span>
+        {!isRemote && (
+          <button
+            type="button"
+            onClick={() => void refreshAllTraineeStates()}
+            disabled={isRefreshingCohort}
+            className="px-3 py-1 rounded-full border border-brand-blue bg-white text-brand-blue text-xs font-bold hover:bg-brand-blue-tint inline-flex items-center gap-1"
+          >
+            <RefreshCw className={`w-3 h-3 ${isRefreshingCohort ? 'animate-spin' : ''}`} />
+            <span>Retry</span>
+          </button>
+        )}
+      </div>
     );
   };
 
@@ -638,9 +685,12 @@ export const TrainerAdminView: React.FC = () => {
             <div className="space-y-8">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <span className="px-3 py-1 rounded-full text-xs font-bold bg-brand-yellow text-brand-blue">
-                    GuzoGo Academy · Solget Travel PLC
-                  </span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="px-3 py-1 rounded-full text-xs font-bold bg-brand-yellow text-brand-blue">
+                      GuzoGo Academy · Solget Travel PLC
+                    </span>
+                    {renderSyncPill()}
+                  </div>
                   <h1 className="mt-1.5">Trainer Operations Overview</h1>
                   <p className="text-[17px] text-brand-muted">
                     Monitor active trainees, manage registered emails, provision real platform seats, and inspect cohort readiness.
@@ -841,17 +891,19 @@ export const TrainerAdminView: React.FC = () => {
 
               <div className="rounded-2xl border border-brand-border bg-white shadow-card overflow-hidden">
                 <div className="overflow-x-auto">
-                  <table className="w-full text-left text-[15px]">
+                  <table className="w-full text-left text-[14px]">
                     <thead className="bg-brand-blue-tint border-b border-brand-border text-brand-blue">
                       <tr>
-                        <th className="py-4 px-5 font-bold">Student</th>
-                        <th className="py-4 px-5 font-bold">Status</th>
-                        <th className="py-4 px-5 font-bold">Current Step</th>
-                        <th className="py-4 px-5 font-bold">Passed / %</th>
-                        <th className="py-4 px-5 font-bold">Avg Quiz</th>
-                        <th className="py-4 px-5 font-bold">Last Active</th>
-                        <th className="py-4 px-5 font-bold">Progress State</th>
-                        <th className="py-4 px-5 font-bold">Details</th>
+                        <th className="py-3.5 px-3.5 font-bold">Student</th>
+                        <th className="py-3.5 px-2.5 font-bold whitespace-nowrap">Status</th>
+                        <th className="py-3.5 px-3 font-bold">Current Step</th>
+                        <th className="py-3.5 px-3 font-bold whitespace-nowrap">Passed / %</th>
+                        <th className="py-3.5 px-2.5 font-bold whitespace-nowrap">Avg Quiz</th>
+                        <th className="py-3.5 px-3 font-bold whitespace-nowrap">Last Active</th>
+                        <th className="py-3.5 px-3 font-bold whitespace-nowrap">Progress State</th>
+                        <th className="py-3.5 px-3.5 font-bold text-right whitespace-nowrap sticky right-0 bg-brand-blue-tint">
+                          Details
+                        </th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-brand-border">
@@ -871,24 +923,29 @@ export const TrainerAdminView: React.FC = () => {
                             allTraineeStates[u.email] ||
                             createDefaultLearnerState(u.email, u);
                           const sum = computeTraineeSummary(st, liveModules);
+                          const relAgo = formatRelativeAgo(st.lastActiveAt);
                           return (
                             <tr
                               key={u.email}
                               onClick={() => setDrawerTraineeEmail(u.email)}
-                              className="hover:bg-brand-blue-tint/35 cursor-pointer transition-colors"
+                              className="group hover:bg-brand-blue-tint/35 cursor-pointer transition-colors"
                             >
-                              <td className="py-4 px-5">
-                                <div className="font-bold text-brand-blue">{u.fullName}</div>
-                                <div className="text-xs font-mono text-brand-muted">{u.email}</div>
+                              <td className="py-3.5 px-3.5 max-w-[215px]">
+                                <div className="font-bold text-brand-blue truncate">
+                                  {u.fullName}
+                                </div>
+                                <div className="text-xs font-mono text-brand-muted truncate">
+                                  {u.email}
+                                </div>
                                 {u.cohortNote && (
-                                  <div className="text-[11px] text-brand-muted mt-0.5">
+                                  <div className="text-[11px] text-brand-muted mt-0.5 truncate">
                                     {u.cohortNote}
                                   </div>
                                 )}
                               </td>
-                              <td className="py-4 px-5">
+                              <td className="py-3.5 px-2.5 whitespace-nowrap">
                                 <span
-                                  className={`px-2.5 py-1 rounded-full text-xs font-bold ${
+                                  className={`px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap ${
                                     u.status === 'Active'
                                       ? 'bg-brand-yellow text-brand-blue'
                                       : 'bg-brand-blue-tint text-brand-muted'
@@ -897,53 +954,68 @@ export const TrainerAdminView: React.FC = () => {
                                   {u.status}
                                 </span>
                               </td>
-                              <td className="py-4 px-5 font-semibold text-brand-blue">
-                                M{sum.highestUnlocked} · Page {sum.currentPageNumber}
+                              <td className="py-3.5 px-3 min-w-[140px] max-w-[180px]">
+                                <div className="font-bold text-brand-blue whitespace-nowrap">
+                                  M{sum.highestUnlocked} · Page {sum.currentPageNumber}
+                                </div>
+                                {sum.currentPageTitle && (
+                                  <div
+                                    title={sum.currentPageTitle}
+                                    className="text-[11px] text-brand-muted truncate mt-0.5"
+                                  >
+                                    {sum.currentPageTitle}
+                                  </div>
+                                )}
                               </td>
-                              <td className="py-4 px-5">
+                              <td className="py-3.5 px-3 whitespace-nowrap">
                                 <div className="font-bold text-brand-blue">
                                   {sum.passedPages}/{sum.totalPages} ({sum.overallPct}%)
                                 </div>
-                                <div className="w-24 h-1.5 rounded-full bg-brand-blue-tint overflow-hidden mt-1">
+                                <div className="w-20 h-1.5 rounded-full bg-brand-blue-tint overflow-hidden mt-1">
                                   <div
                                     className="h-full bg-brand-yellow"
                                     style={{ width: `${sum.overallPct}%` }}
                                   />
                                 </div>
                               </td>
-                              <td className="py-4 px-5 font-bold text-brand-blue">
+                              <td className="py-3.5 px-2.5 font-bold text-brand-blue whitespace-nowrap">
                                 {sum.avgScore ? `${sum.avgScore}%` : '—'}
                               </td>
-                              <td className="py-4 px-5 text-xs text-brand-muted">
+                              <td className="py-3.5 px-3 text-xs text-brand-muted whitespace-nowrap">
                                 {st.lastActiveAt ? (
-                                  <span className="font-mono">
-                                    {formatDateTime(st.lastActiveAt)}
-                                  </span>
+                                  <div>
+                                    <div className="font-mono text-brand-blue font-semibold">
+                                      {formatDateTime(st.lastActiveAt)}
+                                    </div>
+                                    {relAgo && (
+                                      <div className="text-[11px] text-brand-muted">{relAgo}</div>
+                                    )}
+                                  </div>
                                 ) : (
                                   <span>Not Started</span>
                                 )}
                               </td>
-                              <td className="py-4 px-5">
+                              <td className="py-3.5 px-3 whitespace-nowrap">
                                 <span
-                                  className={`px-2.5 py-1 rounded-full text-xs font-bold ${
-                                    st.day15ExamResult?.passed
+                                  className={`px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap ${
+                                    sum.progressState === 'Completed'
                                       ? 'bg-brand-yellow text-brand-blue'
-                                      : sum.notStarted
+                                      : sum.progressState === 'Not Started'
                                       ? 'bg-white border border-brand-border text-brand-muted'
                                       : 'bg-brand-blue-tint text-brand-blue'
                                   }`}
                                 >
-                                  {sum.certStatus}
+                                  {sum.progressState}
                                 </span>
                               </td>
-                              <td className="py-4 px-5">
+                              <td className="py-3.5 px-3.5 text-right whitespace-nowrap sticky right-0 bg-white group-hover:bg-brand-blue-tint/40">
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setDrawerTraineeEmail(u.email);
                                   }}
-                                  className="px-3.5 py-2 rounded-xl bg-brand-blue text-white text-xs font-bold hover:bg-brand-blue-dark"
+                                  className="px-3.5 py-2 rounded-xl bg-brand-blue text-white text-xs font-bold hover:bg-brand-blue-dark whitespace-nowrap"
                                 >
                                   Inspect
                                 </button>
@@ -1401,89 +1473,161 @@ export const TrainerAdminView: React.FC = () => {
               </button>
             </div>
 
-            {/* Per-Module & Per-Page Status Breakdown */}
+            {/* Top Drawer Location, Progress Bar, Avg Quiz & Last Active Strip */}
             {(() => {
               const drawerSum = computeTraineeSummary(drawerTrainee, liveModules);
               return (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-[18px] font-bold text-brand-blue">
-                      Per-Module &amp; Per-Page Progress ({drawerSum.passedPages}/{drawerSum.totalPages})
-                    </h3>
-                    <span className="text-xs font-bold text-brand-blue">
-                      Overall: {drawerSum.overallPct}%
-                    </span>
-                  </div>
-                  <div className="grid sm:grid-cols-2 gap-3 max-h-[320px] overflow-y-auto pr-1">
-                    {liveModules.map((mod) => {
-                      const modUnlocked = mod.number <= drawerSum.highestUnlocked;
-                      return (
+                <div className="space-y-6">
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    <div className="rounded-xl border border-brand-border bg-white p-4">
+                      <div className="text-[11px] font-bold uppercase text-brand-muted">
+                        Current Location
+                      </div>
+                      <div className="mt-1 text-base font-bold text-brand-blue">
+                        Module {drawerSum.highestUnlocked} · Page {drawerSum.currentPageNumber}
+                      </div>
+                      <div className="text-xs text-brand-muted truncate mt-0.5">
+                        {drawerSum.currentPageTitle || 'Active Step'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-brand-border bg-white p-4">
+                      <div className="text-[11px] font-bold uppercase text-brand-muted">
+                        Overall Progress
+                      </div>
+                      <div className="mt-1 text-base font-bold text-brand-blue">
+                        {drawerSum.passedPages}/{drawerSum.totalPages} pages ({drawerSum.overallPct}%)
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-brand-blue-tint overflow-hidden mt-2">
                         <div
-                          key={mod.id}
-                          className="rounded-xl border border-brand-border bg-white p-3.5 space-y-2"
-                        >
-                          <div className="flex items-center justify-between gap-2 text-xs font-bold text-brand-blue">
-                            <span className="truncate">
-                              M{mod.number}: {mod.title}
-                            </span>
-                            {!modUnlocked && (
-                              <Lock className="w-3.5 h-3.5 text-brand-muted shrink-0" />
-                            )}
-                          </div>
-                          <div className="space-y-1">
-                            {mod.pages.map((p, idx) => {
-                              const prog = drawerTrainee.lessonProgress[p.id];
-                              const passed = p.quiz
-                                ? (prog ? prog.passed : Boolean(drawerTrainee.quizAttempts[p.id]?.passed)) &&
-                                  drawerTrainee.completedPageIds.includes(p.id)
-                                : p.showFinalExamEntry
-                                ? drawerTrainee.day15ExamResult?.passed === true
-                                : drawerTrainee.completedPageIds.includes(p.id);
-                              const prevPage = idx > 0 ? mod.pages[idx - 1] : null;
-                              const prevPassed = !prevPage
-                                ? true
-                                : prevPage.quiz
-                                ? drawerTrainee.completedPageIds.includes(prevPage.id) &&
-                                  Boolean(
-                                    drawerTrainee.lessonProgress[prevPage.id]?.passed ||
-                                      drawerTrainee.quizAttempts[prevPage.id]?.passed
-                                  )
-                                : drawerTrainee.completedPageIds.includes(prevPage.id);
-                              const statusLabel = passed
-                                ? 'Completed'
-                                : modUnlocked && prevPassed
-                                ? 'In Progress'
-                                : 'Locked';
-                              return (
-                                <div
-                                  key={p.id}
-                                  className="flex items-center justify-between gap-2 text-xs py-1 px-2 rounded-lg bg-brand-blue-tint/45"
-                                >
-                                  <span className="truncate text-brand-ink">
-                                    P{p.pageNumber}. {p.title}
-                                  </span>
-                                  <span
-                                    className={`px-2 py-0.5 rounded-full font-bold shrink-0 inline-flex items-center gap-1 ${
-                                      statusLabel === 'Completed'
-                                        ? 'bg-brand-yellow text-brand-blue'
-                                        : statusLabel === 'In Progress'
-                                        ? 'bg-brand-blue text-white'
-                                        : 'bg-white border border-brand-border text-brand-muted'
-                                    }`}
+                          className="h-full bg-brand-yellow"
+                          style={{ width: `${drawerSum.overallPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-brand-border bg-white p-4">
+                      <div className="text-[11px] font-bold uppercase text-brand-muted">
+                        Average Quiz Score
+                      </div>
+                      <div className="mt-1 text-xl font-bold text-brand-blue">
+                        {drawerSum.avgScore ? `${drawerSum.avgScore}%` : '—'}
+                      </div>
+                      <div className="text-xs text-brand-muted mt-0.5">
+                        {drawerSum.progressState}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-brand-border bg-white p-4">
+                      <div className="text-[11px] font-bold uppercase text-brand-muted">
+                        Last Active (EAT)
+                      </div>
+                      <div className="mt-1 text-xs font-mono font-bold text-brand-blue">
+                        {formatDateTime(drawerTrainee.lastActiveAt)}
+                      </div>
+                      <div className="text-[11px] text-brand-muted mt-0.5">
+                        {formatRelativeAgo(drawerTrainee.lastActiveAt) || 'No attempts yet'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Per-Module & Per-Page Status Breakdown */}
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-[18px] font-bold text-brand-blue">
+                        Modules 1–9 Breakdown ({drawerSum.passedPages}/{drawerSum.totalPages} Passed)
+                      </h3>
+                      <span className="text-xs font-bold text-brand-blue">
+                        {drawerSum.completedMods}/{liveModules.length} Modules Complete
+                      </span>
+                    </div>
+                    <div className="grid sm:grid-cols-2 gap-3 max-h-[360px] overflow-y-auto pr-1">
+                      {liveModules.map((mod) => {
+                        const modUnlocked = mod.number <= drawerSum.highestUnlocked;
+                        return (
+                          <div
+                            key={mod.id}
+                            className="rounded-xl border border-brand-border bg-white p-3.5 space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-xs font-bold text-brand-blue">
+                              <span className="truncate">
+                                M{mod.number}: {mod.title}
+                              </span>
+                              {!modUnlocked && (
+                                <Lock className="w-3.5 h-3.5 text-brand-muted shrink-0" />
+                              )}
+                            </div>
+                            <div className="space-y-1">
+                              {mod.pages.map((p, idx) => {
+                                const prog = drawerTrainee.lessonProgress[p.id];
+                                const scoreRec = drawerTrainee.quizScores[p.id];
+                                const attemptsCount = prog?.attempts?.length || scoreRec?.attempts || 0;
+                                const bestPct = prog?.attempts?.length
+                                  ? prog.bestScorePct
+                                  : scoreRec?.score;
+                                const passed = p.quiz
+                                  ? (prog ? prog.passed : Boolean(drawerTrainee.quizAttempts[p.id]?.passed)) &&
+                                    drawerTrainee.completedPageIds.includes(p.id)
+                                  : p.showFinalExamEntry
+                                  ? drawerTrainee.day15ExamResult?.passed === true
+                                  : drawerTrainee.completedPageIds.includes(p.id);
+                                const prevPage = idx > 0 ? mod.pages[idx - 1] : null;
+                                const prevPassed = !prevPage
+                                  ? true
+                                  : prevPage.quiz
+                                  ? drawerTrainee.completedPageIds.includes(prevPage.id) &&
+                                    Boolean(
+                                      drawerTrainee.lessonProgress[prevPage.id]?.passed ||
+                                        drawerTrainee.quizAttempts[prevPage.id]?.passed
+                                    )
+                                  : drawerTrainee.completedPageIds.includes(prevPage.id);
+                                const statusLabel = passed
+                                  ? 'Passed'
+                                  : modUnlocked && prevPassed
+                                  ? 'Current'
+                                  : 'Locked';
+                                return (
+                                  <div
+                                    key={p.id}
+                                    className="flex items-center justify-between gap-2 text-xs py-1.5 px-2.5 rounded-lg bg-brand-blue-tint/45"
                                   >
-                                    {statusLabel === 'Completed' && (
-                                      <CheckCircle2 className="w-3 h-3" />
-                                    )}
-                                    {statusLabel === 'Locked' && <Lock className="w-3 h-3" />}
-                                    <span>{statusLabel}</span>
-                                  </span>
-                                </div>
-                              );
-                            })}
+                                    <div className="min-w-0 flex-1">
+                                      <div className="truncate font-semibold text-brand-ink">
+                                        P{p.pageNumber}. {p.title}
+                                      </div>
+                                      {p.quiz && (
+                                        <div className="text-[10px] text-brand-muted font-mono">
+                                          {attemptsCount > 0
+                                            ? `Best: ${bestPct ?? 0}% · ${attemptsCount} attempt${
+                                                attemptsCount === 1 ? '' : 's'
+                                              }`
+                                            : '0 attempts'}
+                                        </div>
+                                      )}
+                                    </div>
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full font-bold shrink-0 inline-flex items-center gap-1 ${
+                                        statusLabel === 'Passed'
+                                          ? 'bg-brand-yellow text-brand-blue'
+                                          : statusLabel === 'Current'
+                                          ? 'bg-brand-blue text-white'
+                                          : 'bg-white border border-brand-border text-brand-muted'
+                                      }`}
+                                    >
+                                      {statusLabel === 'Passed' && (
+                                        <CheckCircle2 className="w-3 h-3" />
+                                      )}
+                                      {statusLabel === 'Locked' && <Lock className="w-3 h-3" />}
+                                      <span>{statusLabel}</span>
+                                    </span>
+                                  </div>
+                                );
+                              })}
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               );
@@ -1948,10 +2092,11 @@ export const TrainerAdminView: React.FC = () => {
               </button>
               <button
                 type="button"
+                disabled={isSavingUser}
                 onClick={handleConfirmDeleteUser}
-                className="px-4 py-2 rounded-xl bg-brand-blue text-white text-sm font-bold hover:bg-brand-blue-dark"
+                className="px-4 py-2 rounded-xl bg-brand-blue text-white text-sm font-bold hover:bg-brand-blue-dark disabled:opacity-50"
               >
-                Confirm Delete
+                {isSavingUser ? 'Deleting from Supabase...' : 'Confirm Delete'}
               </button>
             </div>
           </div>

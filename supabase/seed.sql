@@ -1,15 +1,11 @@
 -- ============================================================================
--- GuzoGo Academy — Seeded Users & Starter Progress Rows
+-- GuzoGo Academy — Seeded Real Users & Starter Progress Rows
 -- Run after supabase/schema.sql inside Supabase SQL Editor
 -- ============================================================================
 
 INSERT INTO public.users (email, full_name, role, status, cohort_note)
 VALUES
   ('yohannes.abebaw@guzogo.com', 'Yohannes Abebaw (Lead Trainer)', 'trainer', 'active', 'Solget Travel PLC · Addis HQ'),
-  ('trainer1@guzogo.com', 'Lead Trainer 1 (Operations)', 'trainer', 'active', 'Solget Travel PLC · Addis HQ'),
-  ('trainer2@guzogo.com', 'Lead Trainer 2 (CX QA)', 'trainer', 'active', 'Solget Travel PLC · Addis HQ'),
-  ('trainee1@guzogo.com', 'Abel Tesfaye', 'trainee', 'active', 'Batch 2026-Q4 · Addis HQ'),
-  ('trainee2@guzogo.com', 'Tigist Kebede', 'trainee', 'active', 'Batch 2026-Q4 · Addis HQ'),
   ('abelataklti9@gmail.com', 'Abel Ataklti', 'trainee', 'active', 'Batch 2026-Q4 · External Gmail Onboarding'),
   ('kalkidanfelekeki@gmail.com', 'Kalkidan Feleke', 'trainee', 'active', 'Batch 2026-Q4 · External Gmail Onboarding')
 ON CONFLICT (email) DO NOTHING;

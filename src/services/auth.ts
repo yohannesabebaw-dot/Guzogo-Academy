@@ -8,21 +8,15 @@ import { normalizeEmail, storageService } from './storage';
 
 const SESSION_STORAGE_KEY = 'guzogo_academy:session';
 
-const readEnvFlag = (): boolean => {
+function readExpectedOtpCode(): string {
   try {
     const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
-    return env?.VITE_DEMO_OTP_BYPASS !== 'false';
+    const raw = (env?.VITE_OTP_CODE || '').trim();
+    return raw || '123456';
   } catch {
-    return true;
+    return '123456';
   }
-};
-
-/**
- * Single configurable OTP bypass toggle:
- * - True (MVP default): accepts any 6-digit numeric code (/^\d{6}$/).
- * - False (VITE_DEMO_OTP_BYPASS='false'): routes verification through real backend OTP adapter.
- */
-export const DEMO_ACCEPT_ANY_6_DIGIT_OTP: boolean = readEnvFlag();
+}
 
 export interface OtpAuthAdapter {
   getSession(): AuthSession | null;
@@ -41,14 +35,16 @@ export const authService: OtpAuthAdapter = {
       if (!parsed?.email) return null;
 
       const user = storageService.findUserByEmail(parsed.email);
-      if (!user || user.status !== 'Active') {
-        // When Supabase remote mode is active, verifySessionRemote() resolves against DB cleanly;
-        // if offline/local-only or explicitly marked Inactive, enforce local check immediately.
-        if (user && user.status !== 'Active') {
-          localStorage.removeItem(SESSION_STORAGE_KEY);
-          return null;
-        }
-        return parsed;
+      if (user && user.status !== 'Active') {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+        return null;
+      }
+
+      if (!user) {
+        return {
+          ...parsed,
+          email: normalizeEmail(parsed.email),
+        };
       }
 
       return {
@@ -103,8 +99,7 @@ export const authService: OtpAuthAdapter = {
       };
     }
 
-    // Always query the live shared directory (Supabase when active) so trainer additions on
-    // any device work immediately across all browsers/devices.
+    // Query live Supabase directory so newly added or deleted users sync immediately across devices
     const lookup = await storageService.findUserByEmailRemote(check.normalized);
     if (!lookup.ok) {
       return {
@@ -119,15 +114,6 @@ export const authService: OtpAuthAdapter = {
         ok: false,
         message:
           'This email is not registered or has been deactivated. Contact your GuzoGo Academy trainer to grant access.',
-      };
-    }
-
-    if (!DEMO_ACCEPT_ANY_6_DIGIT_OTP) {
-      // Production hook: replace this branch with Supabase Auth signInWithOtp / POST /api/auth/request-otp
-      return {
-        ok: false,
-        message:
-          'Production email OTP server is not yet connected. Configure backend OTP verification or set VITE_DEMO_OTP_BYPASS=true for MVP testing.',
       };
     }
 
@@ -149,14 +135,15 @@ export const authService: OtpAuthAdapter = {
     }
 
     const cleanCode = codeInput.trim();
-    if (!/^\d{6}$/.test(cleanCode)) {
+    const expectedCode = readExpectedOtpCode();
+    if (!/^\d{6}$/.test(cleanCode) || cleanCode !== expectedCode) {
       return {
         ok: false,
-        message: 'Please enter a valid 6-digit numeric code.',
+        message: 'Invalid OTP code. Please check your code and try again.',
       };
     }
 
-    // Always re-verify against the live shared directory on OTP verify
+    // Re-verify against live Supabase directory before granting a session
     const lookup = await storageService.findUserByEmailRemote(check.normalized);
     if (!lookup.ok) {
       return {
@@ -171,14 +158,6 @@ export const authService: OtpAuthAdapter = {
         ok: false,
         message:
           'This email is not registered or has been deactivated. Contact your GuzoGo Academy trainer to grant access.',
-      };
-    }
-
-    if (!DEMO_ACCEPT_ANY_6_DIGIT_OTP) {
-      // Production hook: call supabase.auth.verifyOtp / POST /api/auth/verify-otp here
-      return {
-        ok: false,
-        message: 'Real OTP backend verification is disabled in offline MVP bundle.',
       };
     }
 

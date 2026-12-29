@@ -10,7 +10,6 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import { useLms } from '../../context/LmsContext';
-import { DEMO_ACCEPT_ANY_6_DIGIT_OTP } from '../../services/auth';
 import { UserRole } from '../../types/lms';
 import { sanitizeEmailInput, validateEmail } from '../../utils/emailValidation';
 
@@ -479,13 +478,6 @@ export const LoginPage: React.FC = () => {
                     </span>
                   </button>
                 </div>
-
-                {DEMO_ACCEPT_ANY_6_DIGIT_OTP && (
-                  <p className="pt-3 border-t border-brand-border text-[11px] leading-relaxed text-brand-muted text-center">
-                    Demo mode active — email delivery is simulated; enter any 6-digit numeric
-                    code to continue.
-                  </p>
-                )}
               </form>
             )}
           </div>

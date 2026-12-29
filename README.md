@@ -28,63 +28,51 @@ npm.cmd run build
 
 ---
 
-## Passwordless OTP Authentication, Cross-Device Sync & Dynamic Users
+## Authentication, Supabase Primary Database & Dynamic Users
 
-Every route in GuzoGo Academy requires signing in at `/login` via **Learning Management System** sign-on (no passwords, no Sign Up form, no Guest mode, no OAuth bypass). Entering an email automatically detects its role (`trainer` or `trainee`) and status (`Active` or `Inactive`) from the shared User Directory.
+Every route in GuzoGo Academy requires signing in at `/login` via **Learning Management System** sign-on (no passwords, no Sign Up form, no Guest mode, no OAuth bypass). Entering an email verifies it live against the Supabase `public.users` table and detects its role (`trainer` or `trainee`) and status (`active` or `inactive`).
 
-### Initial Seeded Accounts
+### Seeded Real Accounts (`supabase/seed.sql`)
 
 | Role | Email | Initial Status | Post-Login Destination |
 | --- | --- | --- | --- |
 | **Trainer** | `yohannes.abebaw@guzogo.com` | `Active` | `/admin` (Trainer Workspace) |
-| **Trainer** | `trainer1@guzogo.com` | `Active` | `/admin` (Trainer Workspace) |
-| **Trainer** | `trainer2@guzogo.com` | `Active` | `/admin` (Trainer Workspace) |
-| **Trainee** | `trainee1@guzogo.com` | `Active` | `/dashboard` (Trainee Portal) |
-| **Trainee** | `trainee2@guzogo.com` | `Active` | `/dashboard` (Trainee Portal) |
 | **Trainee** | `abelataklti9@gmail.com` | `Active` | `/dashboard` (Trainee Portal) |
 | **Trainee** | `kalkidanfelekeki@gmail.com` | `Active` | `/dashboard` (Trainee Portal) |
 
-### Enabling Cross-Device Sync with Supabase (3 Steps)
+Any additional trainee or trainer emails created in **Trainer Workspace -> Users (`/admin/users`)** are saved directly to Supabase `public.users`. Deleting a user runs a confirmed `DELETE` on `public.users` (cascading to `trainee_progress`), so removed emails cannot log in or reappear.
 
-Without Supabase environment keys, the app runs cleanly in **Local Mode Only** (per-browser `localStorage`). To make trainer-added emails, trainee progress, and CMS edits sync across every computer and mobile device:
+### Vercel Environment Variables Checklist
 
-1. **Create a Supabase Project:** Open [supabase.com](https://supabase.com), create a new project, and open the **SQL Editor**.
-2. **Run Schema & Seed SQL:** Paste and run [`supabase/schema.sql`](supabase/schema.sql) first to create `users`, `trainee_progress` (with `last_active_at`), and `course_overrides`, then run [`supabase/seed.sql`](supabase/seed.sql) to seed all 7 initial accounts and starter trainee rows (`ON CONFLICT DO NOTHING`).
-3. **Set Environment Keys on Your Host:** Add `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` (see [`.env.example`](.env.example)) to `.env` locally or to your hosting provider (e.g., Vercel / Netlify environment variables) and redeploy. Trainer **Users** and **Students** views will display **`Live Cross-Device Sync: Connected`**.
+Set these environment variables in **Vercel Project Settings -> Environment Variables** before deploying (or after connecting your branch):
 
-#### Standalone SQL Patch for Existing Supabase Databases (RLS + `last_active_at` + Realtime)
-If you already ran an earlier `schema.sql`, paste and run this snippet in Supabase **SQL Editor** so Trainers can read all `trainee_progress` rows and receive live cross-device updates:
+- `VITE_SUPABASE_URL` — Required (`https://<your-project-ref>.supabase.co`)
+- `VITE_SUPABASE_ANON_KEY` — Required (your Supabase publishable / anon key)
+- `VITE_OTP_CODE` — Optional (6-digit verification code override for `src/services/auth.ts`; defaults to internal MVP verification code when omitted)
+
+> Re-deploy in Vercel after saving environment variables so Vite bundles them into the client build. Trainer **Overview**, **Students**, and **Users** will show **`Live Supabase Sync: Connected`** when configured cleanly.
+
+### Supabase Setup & Non-Destructive Schema
+
+1. **Create a Supabase Project:** Open [supabase.com](https://supabase.com), open the **SQL Editor**, and run [`supabase/schema.sql`](supabase/schema.sql) (additive & non-destructive; configures `users`, `trainee_progress` with `ON DELETE CASCADE`, `course_overrides`, `last_active_at` indexes, RLS grants/policies, and `supabase_realtime`).
+2. **Seed Real Users:** Run [`supabase/seed.sql`](supabase/seed.sql) (`ON CONFLICT (email) DO NOTHING`).
+3. **One-Time Cleanup SQL (Remove Earlier Dummy Accounts):** If an earlier seed inserted placeholder accounts, run this one-time cleanup in the Supabase SQL Editor (`trainee_progress` cascades via foreign key):
 
 ```sql
-ALTER TABLE public.trainee_progress
-  ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ NOT NULL DEFAULT now();
-
-GRANT USAGE ON SCHEMA public TO anon, authenticated;
-GRANT ALL ON TABLE public.users, public.trainee_progress, public.course_overrides TO anon, authenticated;
-
-DROP POLICY IF EXISTS "mvp_anon_users_all" ON public.users;
-CREATE POLICY "mvp_anon_users_all" ON public.users
-  FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "mvp_anon_trainee_progress_all" ON public.trainee_progress;
-CREATE POLICY "mvp_anon_trainee_progress_all" ON public.trainee_progress
-  FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
-
-DROP POLICY IF EXISTS "mvp_anon_course_overrides_all" ON public.course_overrides;
-CREATE POLICY "mvp_anon_course_overrides_all" ON public.course_overrides
-  FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
-
-ALTER PUBLICATION supabase_realtime ADD TABLE public.users, public.trainee_progress;
+DELETE FROM public.users
+WHERE email IN (
+  'trainer1@guzogo.com',
+  'trainer2@guzogo.com',
+  'trainee1@guzogo.com',
+  'trainee2@guzogo.com'
+);
 ```
 
-> **Production Security Reminder (`VITE_DEMO_OTP_BYPASS` & RLS):**
-> - By default, `VITE_DEMO_OTP_BYPASS=true` accepts any 6-digit numeric code for internal MVP testing. Before opening GuzoGo Academy publicly:
->   1. Set `VITE_DEMO_OTP_BYPASS=false` and wire real email OTP verification inside [`src/services/auth.ts`](src/services/auth.ts) (e.g., Supabase Auth Email OTP).
->   2. Replace the prototype `anon` policies inside [`supabase/schema.sql`](supabase/schema.sql) with strict **Row Level Security (`RLS`)** policies scoped by authenticated `auth.email()` and trainer role claims, and move exam answer keys to server-side checks.
+> **Production Security Reminder (`auth.ts` & RLS):**
+> - Before opening GuzoGo Academy publicly, replace the prototype OTP check in [`src/services/auth.ts`](src/services/auth.ts) with real email OTP delivery (e.g., Supabase Auth Email OTP) and tighten the non-blocking RLS policies inside [`supabase/schema.sql`](supabase/schema.sql) using `auth.email()` / trainer role claims.
 
-### Creating Dynamic Emails (`/admin/users`)
-- Trainers can create, edit, deactivate (`Inactive`), or delete **any valid email address** (including `@gmail.com`, partner domains, or corporate emails) inside **Trainer Workspace -> Users (`/admin/users`)**.
-- Creating an active `trainee` email automatically creates their isolated progress record visible in **Students (`/admin/students`)** and enables immediate OTP login on `/login` across connected devices.
+### Legacy Local Progress Preservation
+When a trainee signs in for the first time after Supabase sync is enabled, [`src/services/storage.ts`](src/services/storage.ts) compares any legacy `localStorage` progress on their device against their remote `trainee_progress` row, safely merges the further-ahead state (union of `completedPageIds`, all quiz attempts, and highest unlocked module/page), and upserts it to Supabase once confirmed—after which Supabase remains the single source of truth.
 
 ---
 

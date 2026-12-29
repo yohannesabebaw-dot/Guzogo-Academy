@@ -1,6 +1,6 @@
 -- ============================================================================
--- GuzoGo Academy — Supabase PostgreSQL Schema
--- Enables cross-device user directory, trainee progress & trainer CMS overrides
+-- GuzoGo Academy — Supabase PostgreSQL Schema (Additive & Non-Destructive)
+-- Primary database for users, trainee progress, and trainer CMS overrides.
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -20,7 +20,9 @@ CREATE TABLE IF NOT EXISTS public.users (
 CREATE INDEX IF NOT EXISTS idx_users_email ON public.users (email);
 CREATE INDEX IF NOT EXISTS idx_users_role_status ON public.users (role, status);
 
--- 2. Isolated Per-Trainee Learning Progress (Modules, Attempts, Checklists, Cert)
+-- 2. Isolated Per-Trainee Learning Progress
+-- Stores activeModuleId, activePageId, completedPageIds, lessonProgress/quiz attempts,
+-- usedQuestionIds, platformAccounts checks, shadowingLogs, day15ExamResult, and last_active_at.
 CREATE TABLE IF NOT EXISTS public.trainee_progress (
   user_email TEXT PRIMARY KEY REFERENCES public.users (email) ON DELETE CASCADE,
   progress_json JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -28,10 +30,12 @@ CREATE TABLE IF NOT EXISTS public.trainee_progress (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Safe migration if trainee_progress existed prior to adding last_active_at
+-- Safe additive column & FK guard for existing tables
 ALTER TABLE public.trainee_progress
   ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ NOT NULL DEFAULT now();
 
+CREATE INDEX IF NOT EXISTS idx_trainee_progress_user_email
+  ON public.trainee_progress (user_email);
 CREATE INDEX IF NOT EXISTS idx_trainee_progress_last_active
   ON public.trainee_progress (last_active_at DESC);
 
@@ -44,14 +48,17 @@ CREATE TABLE IF NOT EXISTS public.course_overrides (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Keep updated_at current on row modifications
+-- Keep updated_at current on row modifications (explicit empty search_path for security)
 CREATE OR REPLACE FUNCTION public.touch_updated_at()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
 BEGIN
   NEW.updated_at = now();
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 DROP TRIGGER IF EXISTS trg_users_updated_at ON public.users;
 CREATE TRIGGER trg_users_updated_at
@@ -69,14 +76,13 @@ CREATE TRIGGER trg_course_overrides_updated_at
   FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
 
 -- ============================================================================
--- MVP Prototype Access Grants & Policies
--- Ensures Trainer views can read ALL users & trainee_progress rows and
--- trainees can upsert their own progress rows across devices.
+-- Non-Blocking Prototype Access Grants & RLS Policies
 --
--- IMPORTANT SECURITY NOTE BEFORE PUBLIC DEPLOYMENT:
--- Replace these permissive prototype policies with strict Row Level Security
--- (RLS) policies backed by Supabase Auth JWT claims (auth.email() / role checks)
--- once VITE_DEMO_OTP_BYPASS is switched to false.
+-- SECURITY NOTICE BEFORE PUBLIC ROLLOUT:
+-- Currently GuzoGo Academy validates users via an application-level OTP gate
+-- rather than Supabase Auth JWT sessions. Before opening publicly, switch auth
+-- to Supabase Auth Email OTP and tighten these RLS policies using auth.email()
+-- and trainer role claims so trainees can only read/write their own rows.
 -- ============================================================================
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
 GRANT ALL ON TABLE public.users, public.trainee_progress, public.course_overrides TO anon, authenticated;
@@ -97,16 +103,16 @@ DROP POLICY IF EXISTS "mvp_anon_course_overrides_all" ON public.course_overrides
 CREATE POLICY "mvp_anon_course_overrides_all" ON public.course_overrides
   FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
 
--- Enable Supabase Realtime events for instant Trainer cohort dashboard updates
+-- Enable Supabase Realtime events for instant Trainer cohort & Inspect drawer updates
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
     BEGIN
-      ALTER PUBLICATION supabase_realtime ADD TABLE public.users;
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.trainee_progress;
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
     BEGIN
-      ALTER PUBLICATION supabase_realtime ADD TABLE public.trainee_progress;
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.users;
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
   END IF;
