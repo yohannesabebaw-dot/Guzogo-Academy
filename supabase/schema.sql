@@ -8,7 +8,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 -- 1. Authorized Users Directory
 CREATE TABLE IF NOT EXISTS public.users (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  email TEXT NOT NULL UNIQUE CHECK (email = lower(email)),
+  email TEXT NOT NULL UNIQUE CHECK (email = lower(trim(email))),
   full_name TEXT NOT NULL,
   role TEXT NOT NULL CHECK (role IN ('trainee', 'trainer')),
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive')),
@@ -21,18 +21,21 @@ CREATE INDEX IF NOT EXISTS idx_users_email ON public.users (email);
 CREATE INDEX IF NOT EXISTS idx_users_role_status ON public.users (role, status);
 
 -- 2. Isolated Per-Trainee Learning Progress
--- Stores activeModuleId, activePageId, completedPageIds, lessonProgress/quiz attempts,
--- usedQuestionIds, platformAccounts checks, shadowingLogs, day15ExamResult, and last_active_at.
+-- Keyed strictly by lowercase trimmed user_email PRIMARY KEY with ON DELETE CASCADE.
 CREATE TABLE IF NOT EXISTS public.trainee_progress (
-  user_email TEXT PRIMARY KEY REFERENCES public.users (email) ON DELETE CASCADE,
+  user_email TEXT PRIMARY KEY REFERENCES public.users (email) ON DELETE CASCADE CHECK (user_email = lower(trim(user_email))),
   progress_json JSONB NOT NULL DEFAULT '{}'::jsonb,
-  last_active_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  last_active_at TIMESTAMPTZ DEFAULT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Safe additive column & FK guard for existing tables
+-- Safe additive column & nullability adjustment for existing tables (never drops data)
 ALTER TABLE public.trainee_progress
-  ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ NOT NULL DEFAULT now();
+  ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ DEFAULT NULL;
+ALTER TABLE public.trainee_progress
+  ALTER COLUMN last_active_at DROP NOT NULL;
+ALTER TABLE public.trainee_progress
+  ALTER COLUMN last_active_at DROP DEFAULT;
 
 CREATE INDEX IF NOT EXISTS idx_trainee_progress_user_email
   ON public.trainee_progress (user_email);

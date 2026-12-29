@@ -1,4 +1,5 @@
 import { MEDIA_ASSETS } from '../data/media';
+import { COURSE_MODULES } from '../data/modules';
 import { REAL_PLATFORMS } from '../data/platforms';
 import { INITIAL_COHORT_RECORDS } from '../data/referenceLibrary';
 import { SEEDED_USERS } from '../data/usersSeed';
@@ -11,6 +12,8 @@ import {
 import {
   AccountProvisionStatus,
   AdminSharedState,
+  AuthSession,
+  CourseModule,
   LearnerState,
   LessonProgress,
   ManagedUser,
@@ -19,22 +22,32 @@ import {
   UserRole,
   UserStatus,
 } from '../types/lms';
-
-type QuizScoreRecord = LearnerState['quizScores'][string];
 import {
   deriveDisplayNameFromEmail,
   normalizeEmail,
   validateEmail,
 } from '../utils/emailValidation';
+import { computeTraineeProgressMetrics } from './progressMetrics';
 
 export { normalizeEmail };
 
+type QuizScoreRecord = LearnerState['quizScores'][string];
+
+const SESSION_STORAGE_KEY = 'guzogo_academy:session';
 const USERS_DIRECTORY_KEY = 'guzogo_academy:users';
-const SEED_VERSION_KEY = 'guzogo_academy:seed_v5';
-const USER_PREFIX = 'guzogo_academy:user:';
+const SEED_VERSION_KEY = 'guzogo_academy:seed_v6';
+const PROGRESS_CACHE_PREFIX = 'guzogo_academy:progress:';
+const LEGACY_USER_PREFIX = 'guzogo_academy:user:';
 const LEGACY_MERGED_PREFIX = 'guzogo_academy:legacy_merged:';
 const ADMIN_STORAGE_KEY = 'guzogo_academy:admin';
 const CMS_OVERRIDE_ROW_ID = 'global_cms_state';
+
+const SHARED_UNSCOPED_PROGRESS_KEYS = [
+  'guzogo_progress',
+  'progress',
+  'currentProgress',
+  'guzogo_academy:progress',
+];
 
 const REMOVED_DUMMY_EMAILS = new Set([
   'trainer1@guzogo.com',
@@ -69,6 +82,67 @@ interface DbProgressRow {
   updated_at?: string | null;
 }
 
+function cloneValue<T>(val: T): T {
+  if (typeof structuredClone === 'function') {
+    return structuredClone(val);
+  }
+  return JSON.parse(JSON.stringify(val)) as T;
+}
+
+export function getUserStorageKey(email: string): string {
+  return `${PROGRESS_CACHE_PREFIX}${normalizeEmail(email)}`;
+}
+
+function getLegacyUserKey(email: string): string {
+  return `${LEGACY_USER_PREFIX}${normalizeEmail(email)}`;
+}
+
+function getLegacyMergedKey(email: string): string {
+  return `${LEGACY_MERGED_PREFIX}${normalizeEmail(email)}`;
+}
+
+function clearSharedUnscopedProgressKeys(): void {
+  try {
+    SHARED_UNSCOPED_PROGRESS_KEYS.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+function readActiveSessionSafe(): AuthSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AuthSession;
+    return parsed?.email ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasGenuineTraineeActivity(st: Partial<LearnerState>): boolean {
+  const completedCount = Array.isArray(st.completedPageIds) ? st.completedPageIds.length : 0;
+  const confirmedCount = Array.isArray(st.confirmedCompletionPages)
+    ? st.confirmedCompletionPages.length
+    : 0;
+  const watchedCount = Array.isArray(st.watchedVideoIds) ? st.watchedVideoIds.length : 0;
+  const shadowingCount = Array.isArray(st.shadowingLogs) ? st.shadowingLogs.length : 0;
+  const attemptsCount = Object.values(st.lessonProgress || {}).reduce(
+    (sum, lp) => sum + (Array.isArray(lp?.attempts) ? lp.attempts.length : 0),
+    0
+  );
+  const legacyAttemptsCount = Object.keys(st.quizAttempts || {}).length;
+  return (
+    completedCount > 0 ||
+    confirmedCount > 0 ||
+    watchedCount > 0 ||
+    shadowingCount > 0 ||
+    attemptsCount > 0 ||
+    legacyAttemptsCount > 0 ||
+    Boolean(st.day15ExamResult)
+  );
+}
+
 function mapDbRowToManagedUser(row: DbUserRow): ManagedUser {
   const role: UserRole = row.role === 'trainer' ? 'trainer' : 'trainee';
   const status: UserStatus =
@@ -82,10 +156,6 @@ function mapDbRowToManagedUser(row: DbUserRow): ManagedUser {
     createdAt: row.created_at || new Date().toISOString(),
     lastActiveAt: row.updated_at,
   };
-}
-
-function getLegacyMergedKey(email: string): string {
-  return `${LEGACY_MERGED_PREFIX}${normalizeEmail(email)}`;
 }
 
 function getPositionRank(moduleId?: string, pageId?: string): number {
@@ -113,11 +183,11 @@ function mergeLessonProgressMaps(
     const r = remoteMap[lessonId];
     const l = localMap[lessonId];
     if (!r && l) {
-      merged[lessonId] = l;
+      merged[lessonId] = cloneValue(l);
       return;
     }
     if (r && !l) {
-      merged[lessonId] = r;
+      merged[lessonId] = cloneValue(r);
       return;
     }
     if (!r || !l) return;
@@ -125,7 +195,7 @@ function mergeLessonProgressMaps(
     const attemptMap = new Map<string, PageQuizAttempt>();
     [...(r.attempts || []), ...(l.attempts || [])].forEach((att) => {
       const key = `${att.attemptNumber}::${att.attemptedAt}`;
-      if (!attemptMap.has(key)) attemptMap.set(key, att);
+      if (!attemptMap.has(key)) attemptMap.set(key, cloneValue(att));
     });
     const combinedAttempts = Array.from(attemptMap.values()).sort((a, b) => {
       if (a.attemptNumber !== b.attemptNumber) return a.attemptNumber - b.attemptNumber;
@@ -148,7 +218,7 @@ function mergeLessonProgressMaps(
       attempts: combinedAttempts,
       bestScorePct: Math.max(r.bestScorePct || 0, l.bestScorePct || 0),
       passed: Boolean(r.passed || l.passed),
-      activeDraw,
+      activeDraw: activeDraw ? cloneValue(activeDraw) : null,
     };
   });
 
@@ -164,8 +234,8 @@ function mergeQuizScoresMaps(
   keys.forEach((k) => {
     const r = remoteMap[k];
     const l = localMap[k];
-    if (!r && l) merged[k] = l;
-    else if (r && !l) merged[k] = r;
+    if (!r && l) merged[k] = cloneValue(l);
+    else if (r && !l) merged[k] = cloneValue(r);
     else if (r && l) {
       merged[k] = {
         score: Math.max(r.score, l.score),
@@ -185,6 +255,13 @@ function mergeFurtherAheadLearnerState(
   localState: LearnerState
 ): LearnerState {
   const email = normalizeEmail(emailInput);
+  if (normalizeEmail(localState.userEmail) !== email) {
+    console.error(
+      `[GuzoGo Storage] Refusing legacy merge: cached userEmail (${localState.userEmail}) !== target (${email})`
+    );
+    return cloneValue(remoteState);
+  }
+
   const completedPageIds = Array.from(
     new Set([...(remoteState.completedPageIds || []), ...(localState.completedPageIds || [])])
   );
@@ -207,13 +284,13 @@ function mergeFurtherAheadLearnerState(
     localState.quizScores || {}
   );
 
-  const quizAttempts: Record<string, PageQuizAttempt> = {
-    ...(remoteState.quizAttempts || {}),
-  };
+  const quizAttempts: Record<string, PageQuizAttempt> = cloneValue(
+    remoteState.quizAttempts || {}
+  );
   Object.entries(localState.quizAttempts || {}).forEach(([k, lAtt]) => {
     const rAtt = quizAttempts[k];
     if (!rAtt || (lAtt.passed && !rAtt.passed) || lAtt.pct > rAtt.pct) {
-      quizAttempts[k] = lAtt;
+      quizAttempts[k] = cloneValue(lAtt);
     }
   });
 
@@ -221,7 +298,7 @@ function mergeFurtherAheadLearnerState(
   const localPos = getPositionRank(localState.activeModuleId, localState.activePageId);
   const useLocalPos = localPos > remotePos;
 
-  const platformAccounts = { ...remoteState.platformAccounts };
+  const platformAccounts = cloneValue(remoteState.platformAccounts);
   (['call-center', 'partner-portal', 'amadeus'] as PlatformId[]).forEach((pid) => {
     const rAcc = remoteState.platformAccounts[pid];
     const lAcc = localState.platformAccounts[pid];
@@ -250,7 +327,7 @@ function mergeFurtherAheadLearnerState(
   [...(remoteState.shadowingLogs || []), ...(localState.shadowingLogs || [])].forEach((log) => {
     const prev = shadowingMap.get(log.id);
     shadowingMap.set(log.id, {
-      ...log,
+      ...cloneValue(log),
       approved: Boolean(prev?.approved || log.approved),
     });
   });
@@ -266,15 +343,17 @@ function mergeFurtherAheadLearnerState(
   const lCert = localState.day15ExamResult;
   const day15ExamResult =
     lCert && (!rCert || (lCert.passed && !rCert.passed) || lCert.overallScore > rCert.overallScore)
-      ? lCert
-      : rCert;
+      ? cloneValue(lCert)
+      : rCert
+      ? cloneValue(rCert)
+      : null;
 
   const lastActiveTimes = [remoteState.lastActiveAt, localState.lastActiveAt]
     .filter((v): v is string => Boolean(v))
     .sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
 
-  return {
-    ...remoteState,
+  const mergedCandidate: LearnerState = {
+    ...cloneValue(remoteState),
     userEmail: email,
     traineeName:
       userMeta?.fullName ||
@@ -301,8 +380,13 @@ function mergeFurtherAheadLearnerState(
     ),
     activeModuleId: useLocalPos ? localState.activeModuleId : remoteState.activeModuleId,
     activePageId: useLocalPos ? localState.activePageId : remoteState.activePageId,
-    lastActiveAt: lastActiveTimes[0] || new Date().toISOString(),
   };
+
+  mergedCandidate.lastActiveAt = hasGenuineTraineeActivity(mergedCandidate)
+    ? lastActiveTimes[0] || new Date().toISOString()
+    : undefined;
+
+  return mergedCandidate;
 }
 
 function isMergedAheadOfRemote(
@@ -350,28 +434,38 @@ function mergeProgressPayload(
   const email = normalizeEmail(emailInput);
   const base = createDefaultLearnerState(email, userMeta);
   const parsed = remoteRow?.progress_json || {};
-  const mergedLastActive =
-    remoteRow?.last_active_at || remoteRow?.updated_at || parsed.lastActiveAt || undefined;
 
-  return {
+  // Guard against corrupted progress_json referencing another user
+  if (parsed.userEmail && normalizeEmail(parsed.userEmail) !== email) {
+    console.error(
+      `[GuzoGo Storage] Ignoring mismatched progress_json payload (${parsed.userEmail}) for row (${email})`
+    );
+    return {
+      ...base,
+      lastActiveAt: remoteRow?.last_active_at || undefined,
+      remoteSynced: Boolean(remoteRow),
+    };
+  }
+
+  const candidate: LearnerState = {
     ...base,
-    ...parsed,
+    ...cloneValue(parsed),
     userEmail: email,
     traineeName: userMeta?.fullName || parsed.traineeName || base.traineeName,
     cohortLabel: userMeta?.cohortNote || parsed.cohortLabel || base.cohortLabel,
-    completedPageIds: Array.isArray(parsed.completedPageIds) ? parsed.completedPageIds : [],
+    completedPageIds: Array.isArray(parsed.completedPageIds) ? [...parsed.completedPageIds] : [],
     confirmedCompletionPages: Array.isArray(parsed.confirmedCompletionPages)
-      ? parsed.confirmedCompletionPages
+      ? [...parsed.confirmedCompletionPages]
       : [],
-    watchedVideoIds: Array.isArray(parsed.watchedVideoIds) ? parsed.watchedVideoIds : [],
-    lessonProgress: parsed.lessonProgress || {},
-    quizAttempts: parsed.quizAttempts || {},
-    quizScores: parsed.quizScores || {},
+    watchedVideoIds: Array.isArray(parsed.watchedVideoIds) ? [...parsed.watchedVideoIds] : [],
+    lessonProgress: parsed.lessonProgress ? cloneValue(parsed.lessonProgress) : {},
+    quizAttempts: parsed.quizAttempts ? cloneValue(parsed.quizAttempts) : {},
+    quizScores: parsed.quizScores ? cloneValue(parsed.quizScores) : {},
     platformAccounts: {
       ...base.platformAccounts,
-      ...(parsed.platformAccounts || {}),
+      ...(parsed.platformAccounts ? cloneValue(parsed.platformAccounts) : {}),
     },
-    shadowingLogs: Array.isArray(parsed.shadowingLogs) ? parsed.shadowingLogs : [],
+    shadowingLogs: Array.isArray(parsed.shadowingLogs) ? cloneValue(parsed.shadowingLogs) : [],
     reverseShadowingChecks: {
       ...base.reverseShadowingChecks,
       ...(parsed.reverseShadowingChecks || {}),
@@ -380,9 +474,96 @@ function mergeProgressPayload(
       ...base.rolePlayRubric,
       ...(parsed.rolePlayRubric || {}),
     },
-    lastActiveAt: mergedLastActive,
+  };
+
+  const activeTimestamp = hasGenuineTraineeActivity(candidate)
+    ? remoteRow?.last_active_at || parsed.lastActiveAt || remoteRow?.updated_at || undefined
+    : undefined;
+
+  return {
+    ...candidate,
+    lastActiveAt: activeTimestamp,
     remoteSynced: Boolean(remoteRow),
   };
+}
+
+function readTaggedCachedUserState(emailInput: string): LearnerState | null {
+  clearSharedUnscopedProgressKeys();
+  const email = normalizeEmail(emailInput);
+  if (!email) return null;
+  const dirMeta = storageService.findUserByEmail(email);
+
+  const tryParseOwnedKey = (key: string): LearnerState | null => {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<LearnerState> & { user_email?: string };
+      const taggedEmail = normalizeEmail(parsed?.userEmail || parsed?.user_email || '');
+      if (!taggedEmail || taggedEmail !== email) {
+        console.warn(
+          `[GuzoGo Storage] Ignoring untagged or mismatched cached progress at ${key} (tagged=${taggedEmail || 'none'}, expected=${email})`
+        );
+        return null;
+      }
+      const base = createDefaultLearnerState(email, dirMeta);
+      const merged: LearnerState = {
+        ...base,
+        ...cloneValue(parsed),
+        userEmail: email,
+        traineeName: dirMeta?.fullName || parsed.traineeName || base.traineeName,
+        cohortLabel: dirMeta?.cohortNote || parsed.cohortLabel || base.cohortLabel,
+        completedPageIds: Array.isArray(parsed.completedPageIds)
+          ? [...parsed.completedPageIds]
+          : [],
+        confirmedCompletionPages: Array.isArray(parsed.confirmedCompletionPages)
+          ? [...parsed.confirmedCompletionPages]
+          : [],
+        watchedVideoIds: Array.isArray(parsed.watchedVideoIds)
+          ? [...parsed.watchedVideoIds]
+          : [],
+        lessonProgress: parsed.lessonProgress ? cloneValue(parsed.lessonProgress) : {},
+        quizAttempts: parsed.quizAttempts ? cloneValue(parsed.quizAttempts) : {},
+        quizScores: parsed.quizScores ? cloneValue(parsed.quizScores) : {},
+        platformAccounts: {
+          ...base.platformAccounts,
+          ...(parsed.platformAccounts ? cloneValue(parsed.platformAccounts) : {}),
+        },
+        shadowingLogs: Array.isArray(parsed.shadowingLogs)
+          ? cloneValue(parsed.shadowingLogs)
+          : [],
+        reverseShadowingChecks: {
+          ...base.reverseShadowingChecks,
+          ...(parsed.reverseShadowingChecks || {}),
+        },
+        rolePlayRubric: {
+          ...base.rolePlayRubric,
+          ...(parsed.rolePlayRubric || {}),
+        },
+      };
+      if (!hasGenuineTraineeActivity(merged)) {
+        merged.lastActiveAt = undefined;
+      }
+      return merged;
+    } catch {
+      return null;
+    }
+  };
+
+  const primary = tryParseOwnedKey(getUserStorageKey(email));
+  if (primary) return primary;
+
+  const legacy = tryParseOwnedKey(getLegacyUserKey(email));
+  if (legacy) {
+    try {
+      localStorage.setItem(getUserStorageKey(email), JSON.stringify(legacy));
+      localStorage.removeItem(getLegacyUserKey(email));
+    } catch {
+      // Ignore
+    }
+    return legacy;
+  }
+
+  return null;
 }
 
 export function createDefaultLearnerState(
@@ -390,7 +571,8 @@ export function createDefaultLearnerState(
   userMeta?: Partial<ManagedUser>
 ): LearnerState {
   const email = normalizeEmail(emailInput);
-  const displayName = userMeta?.fullName || (email ? deriveDisplayNameFromEmail(email) : 'Specialist');
+  const displayName =
+    userMeta?.fullName || (email ? deriveDisplayNameFromEmail(email) : 'Specialist');
   const emailPrefix = email.split('@')[0] || 'specialist';
 
   return {
@@ -447,10 +629,12 @@ export function createDefaultLearnerState(
       evaluatedBy: 'Senior CX Lead (Addis HQ)',
       evaluatedAt: '2026-12-27',
     },
-    cohortRecords: INITIAL_COHORT_RECORDS,
+    cohortRecords: cloneValue(INITIAL_COHORT_RECORDS),
     trainerUnlockedUpToModule: 1,
     activeModuleId: 'm1',
     activePageId: 'm1-p1',
+    lastActiveAt: undefined,
+    remoteSynced: false,
   };
 }
 
@@ -476,11 +660,8 @@ export function createDefaultAdminState(): AdminSharedState {
   };
 }
 
-export function getUserStorageKey(email: string): string {
-  return `${USER_PREFIX}${normalizeEmail(email)}`;
-}
-
-function stripLegacyDummyCacheOnce(existing: ManagedUser[]): ManagedUser[] {
+function stripLegacyCachesOnce(existing: ManagedUser[]): ManagedUser[] {
+  clearSharedUnscopedProgressKeys();
   try {
     if (localStorage.getItem(SEED_VERSION_KEY) === '1') {
       return existing;
@@ -492,6 +673,8 @@ function stripLegacyDummyCacheOnce(existing: ManagedUser[]): ManagedUser[] {
     REMOVED_DUMMY_EMAILS.forEach((dummyEmail) => {
       try {
         localStorage.removeItem(getUserStorageKey(dummyEmail));
+        localStorage.removeItem(getLegacyUserKey(dummyEmail));
+        localStorage.removeItem(getLegacyMergedKey(dummyEmail));
       } catch {
         // Ignore
       }
@@ -501,6 +684,57 @@ function stripLegacyDummyCacheOnce(existing: ManagedUser[]): ManagedUser[] {
   } catch {
     return existing;
   }
+}
+
+function logCohortDiagnostics(
+  users: ManagedUser[],
+  traineeStates: Record<string, LearnerState>,
+  modules: CourseModule[] = COURSE_MODULES
+): void {
+  const rows = users
+    .filter((u) => u.role === 'trainee')
+    .map((u) => {
+      const email = normalizeEmail(u.email);
+      const st = traineeStates[email] || createDefaultLearnerState(email, u);
+      const m = computeTraineeProgressMetrics(st, modules);
+      return {
+        email,
+        passedCount: `${m.passedCount}/${m.totalPages} (${m.overallPct}%)`,
+        currentStep: `${m.currentStepLabel}${m.currentPageTitle ? ` (${m.currentPageTitle})` : ''}`,
+        avgQuiz: m.avgQuizScore !== null ? `${m.avgQuizScore}%` : '—',
+        lastActiveAt: m.lastActiveAt || 'Not Started',
+      };
+    });
+  if (typeof console !== 'undefined' && typeof console.info === 'function') {
+    console.info('[GuzoGo Trainer Cohort Sync]', rows);
+  }
+}
+
+async function upsertTraineeProgressRow(
+  sb: NonNullable<ReturnType<typeof getSupabaseClient>>,
+  normalizedEmail: string,
+  payload: LearnerState,
+  lastActiveAt: string | null
+) {
+  const res = await sb.from('trainee_progress').upsert(
+    {
+      user_email: normalizedEmail,
+      progress_json: payload,
+      last_active_at: lastActiveAt,
+    },
+    { onConflict: 'user_email' }
+  );
+  // Graceful fallback if live DB still has NOT NULL on last_active_at prior to schema patch
+  if (res.error?.code === '23502' && lastActiveAt === null) {
+    return sb.from('trainee_progress').upsert(
+      {
+        user_email: normalizedEmail,
+        progress_json: payload,
+      },
+      { onConflict: 'user_email' }
+    );
+  }
+  return res;
 }
 
 export const storageService = {
@@ -555,11 +789,11 @@ export const storageService = {
 
   // ---------------- Local User Directory (Cache + Offline Fallback Only) ----------------
   loadUsers(): ManagedUser[] {
+    clearSharedUnscopedProgressKeys();
     try {
       const raw = localStorage.getItem(USERS_DIRECTORY_KEY);
       if (!raw) {
         if (isSupabaseConfigured()) {
-          // Never auto-seed dummy accounts when Supabase is primary database
           return [];
         }
         const fallbackSeeded = SEEDED_USERS.map((u) => ({
@@ -572,9 +806,9 @@ export const storageService = {
       }
       const parsed = JSON.parse(raw) as ManagedUser[];
       if (!Array.isArray(parsed)) return [];
-      return stripLegacyDummyCacheOnce(parsed);
+      return stripLegacyCachesOnce(parsed);
     } catch {
-      return isSupabaseConfigured() ? [] : SEEDED_USERS;
+      return isSupabaseConfigured() ? [] : cloneValue(SEEDED_USERS);
     }
   },
 
@@ -658,6 +892,7 @@ export const storageService = {
     this.saveUsers(updated);
     try {
       localStorage.removeItem(getUserStorageKey(cleanTarget));
+      localStorage.removeItem(getLegacyUserKey(cleanTarget));
       localStorage.removeItem(getLegacyMergedKey(cleanTarget));
     } catch {
       // Ignore
@@ -726,7 +961,6 @@ export const storageService = {
         return { ok: false, message: error.message };
       }
       if (!data) {
-        // Ensure a deleted user does not linger in local cache
         const pruned = this.loadUsers().filter((u) => normalizeEmail(u.email) !== clean);
         this.saveUsers(pruned);
         return { ok: true, user: null };
@@ -769,7 +1003,6 @@ export const storageService = {
     const cleanEmail = syntaxCheck.normalized;
     const fullName = input.fullName.trim() || deriveDisplayNameFromEmail(cleanEmail);
     const cohortNote = input.cohortNote?.trim() || 'Batch 2026-Q4 · Solget Travel PLC';
-    const nowIso = new Date().toISOString();
 
     try {
       const { data: existingRow, error: checkError } = await sb
@@ -809,16 +1042,14 @@ export const storageService = {
             fullName,
             cohortNote,
           }),
-          lastActiveAt: nowIso,
+          lastActiveAt: undefined,
           remoteSynced: true,
         };
-        const { error: progError } = await sb.from('trainee_progress').upsert(
-          {
-            user_email: cleanEmail,
-            progress_json: defaultProgress,
-            last_active_at: nowIso,
-          },
-          { onConflict: 'user_email' }
+        const { error: progError } = await upsertTraineeProgressRow(
+          sb,
+          cleanEmail,
+          defaultProgress,
+          null
         );
         if (progError) {
           console.error('[GuzoGo Storage] starter trainee_progress upsert error:', progError);
@@ -901,14 +1132,12 @@ export const storageService = {
     }
 
     try {
-      // Wait for explicit Supabase DELETE confirmation (trainee_progress cascades via FK)
       const { error } = await sb.from('users').delete().eq('email', cleanTarget);
       if (error) {
         console.error('[GuzoGo Storage] deleteUserRemote error:', error);
         return { ok: false, message: `Failed to delete user from Supabase: ${error.message}` };
       }
 
-      // Verify row is actually removed in case an RLS policy silently blocked DELETE
       const { data: remaining, error: checkError } = await sb
         .from('users')
         .select('email')
@@ -945,63 +1174,29 @@ export const storageService = {
     }
   },
 
-  // ---------------- Isolated Per-Trainee State (Cache + One-Time Legacy Migration) ----------------
-  hasRawUserState(emailInput: string): boolean {
-    try {
-      return Boolean(localStorage.getItem(getUserStorageKey(emailInput)));
-    } catch {
-      return false;
-    }
-  },
-
+  // ---------------- Isolated Per-Trainee State ----------------
   loadUserState(emailInput: string): LearnerState {
     const email = normalizeEmail(emailInput);
-    const key = getUserStorageKey(email);
     const dirMeta = this.findUserByEmail(email);
-    const fallback = createDefaultLearnerState(email, dirMeta);
-    try {
-      const raw = localStorage.getItem(key);
-      if (!raw) return fallback;
-      const parsed = JSON.parse(raw) as Partial<LearnerState>;
-      return {
-        ...fallback,
-        ...parsed,
-        userEmail: email,
-        traineeName: dirMeta?.fullName || parsed.traineeName || fallback.traineeName,
-        cohortLabel: dirMeta?.cohortNote || parsed.cohortLabel || fallback.cohortLabel,
-        completedPageIds: Array.isArray(parsed.completedPageIds) ? parsed.completedPageIds : [],
-        confirmedCompletionPages: Array.isArray(parsed.confirmedCompletionPages)
-          ? parsed.confirmedCompletionPages
-          : [],
-        watchedVideoIds: Array.isArray(parsed.watchedVideoIds) ? parsed.watchedVideoIds : [],
-        lessonProgress: parsed.lessonProgress || {},
-        quizAttempts: parsed.quizAttempts || {},
-        quizScores: parsed.quizScores || {},
-        platformAccounts: {
-          ...fallback.platformAccounts,
-          ...(parsed.platformAccounts || {}),
-        },
-        shadowingLogs: Array.isArray(parsed.shadowingLogs) ? parsed.shadowingLogs : [],
-        reverseShadowingChecks: {
-          ...fallback.reverseShadowingChecks,
-          ...(parsed.reverseShadowingChecks || {}),
-        },
-        rolePlayRubric: {
-          ...fallback.rolePlayRubric,
-          ...(parsed.rolePlayRubric || {}),
-        },
-      };
-    } catch {
-      return fallback;
-    }
+    const tagged = readTaggedCachedUserState(email);
+    if (tagged) return tagged;
+    return createDefaultLearnerState(email, dirMeta);
   },
 
   saveUserState(emailInput: string, state: LearnerState): void {
     const email = normalizeEmail(emailInput);
+    if (!email || email === 'trainer-preview@guzogo.com') return;
+    if (state.userEmail && normalizeEmail(state.userEmail) !== email) {
+      console.error(
+        `[GuzoGo Storage] Blocked local cache save mismatch: state.userEmail=${state.userEmail} !== ${email}`
+      );
+      return;
+    }
+    clearSharedUnscopedProgressKeys();
     try {
       localStorage.setItem(
         getUserStorageKey(email),
-        JSON.stringify({ ...state, userEmail: email })
+        JSON.stringify({ ...cloneValue(state), userEmail: email })
       );
     } catch {
       // Ignore storage quota issues
@@ -1017,10 +1212,8 @@ export const storageService = {
   },
 
   /**
-   * Loads trainee progress with Supabase as primary source of truth.
-   * Performs a safe ONE-TIME legacy migration merge when first authenticating on a browser
-   * that already holds further-ahead localStorage progress (e.g., Module 4 locally while DB is empty/behind).
-   * After Supabase confirmation, remote DB state is strictly authoritative.
+   * Loads a single trainee's progress strictly filtered by `.eq('user_email', normalizedEmail).maybeSingle()`.
+   * Only migrates localStorage cache if it is explicitly tagged with the EXACT same `user_email`.
    */
   async loadUserStateRemote(
     emailInput: string
@@ -1035,7 +1228,7 @@ export const storageService = {
     try {
       const { data, error } = await sb
         .from('trainee_progress')
-        .select('user_email, progress_json, last_active_at, updated_at')
+        .select('*')
         .eq('user_email', email)
         .maybeSingle();
 
@@ -1059,29 +1252,29 @@ export const storageService = {
       }
 
       if (!alreadyMigrated) {
-        const hasLocal = this.hasRawUserState(email);
-        const localState = hasLocal ? this.loadUserState(email) : null;
-        const merged = localState
-          ? mergeFurtherAheadLearnerState(email, dirMeta, remoteState, localState)
+        const taggedLocal = readTaggedCachedUserState(email);
+        const merged = taggedLocal
+          ? mergeFurtherAheadLearnerState(email, dirMeta, remoteState, taggedLocal)
           : remoteState;
 
         const needsUpsert =
-          !remoteRow || (localState ? isMergedAheadOfRemote(merged, true, remoteState) : false);
+          !remoteRow || (taggedLocal ? isMergedAheadOfRemote(merged, true, remoteState) : false);
 
         if (needsUpsert) {
-          const nowIso = merged.lastActiveAt || new Date().toISOString();
+          const activeTs = hasGenuineTraineeActivity(merged)
+            ? merged.lastActiveAt || new Date().toISOString()
+            : null;
           const payload: LearnerState = {
-            ...merged,
-            lastActiveAt: nowIso,
+            ...cloneValue(merged),
+            userEmail: email,
+            lastActiveAt: activeTs || undefined,
             remoteSynced: true,
           };
-          const { error: upsertErr } = await sb.from('trainee_progress').upsert(
-            {
-              user_email: email,
-              progress_json: payload,
-              last_active_at: nowIso,
-            },
-            { onConflict: 'user_email' }
+          const { error: upsertErr } = await upsertTraineeProgressRow(
+            sb,
+            email,
+            payload,
+            activeTs
           );
           if (upsertErr) {
             console.error('[GuzoGo Storage] legacy merge / starter upsert error:', upsertErr);
@@ -1105,21 +1298,17 @@ export const storageService = {
         return { ok: true, state: remoteState };
       }
 
-      // Already migrated: Supabase is strictly authoritative
       if (!remoteRow) {
-        const nowIso = new Date().toISOString();
         const starter: LearnerState = {
           ...createDefaultLearnerState(email, dirMeta),
-          lastActiveAt: nowIso,
+          lastActiveAt: undefined,
           remoteSynced: true,
         };
-        const { error: upsertErr } = await sb.from('trainee_progress').upsert(
-          {
-            user_email: email,
-            progress_json: starter,
-            last_active_at: nowIso,
-          },
-          { onConflict: 'user_email' }
+        const { error: upsertErr } = await upsertTraineeProgressRow(
+          sb,
+          email,
+          starter,
+          null
         );
         if (upsertErr) {
           console.error('[GuzoGo Storage] starter upsert error:', upsertErr);
@@ -1143,10 +1332,56 @@ export const storageService = {
   },
 
   /**
-   * Fetches ALL users (role = 'trainee') and ALL rows from `trainee_progress` in parallel,
-   * left-joined by normalized lowercase email so every trainee—including 0% trainees—appears accurately.
+   * Targeted single-student fetch for the Trainer `Inspect` drawer:
+   * `.from('trainee_progress').select('*').eq('user_email', normalizedEmail).maybeSingle()`
    */
-  async fetchTrainerCohortRemote(): Promise<{
+  async loadTraineeRowForTrainerRemote(
+    emailInput: string,
+    userMeta?: Partial<ManagedUser>
+  ): Promise<{ ok: boolean; state: LearnerState; error?: string }> {
+    const email = normalizeEmail(emailInput);
+    const meta = userMeta || this.findUserByEmail(email);
+    const sb = getSupabaseClient();
+    if (!sb) {
+      return { ok: true, state: this.loadUserState(email) };
+    }
+
+    try {
+      const { data, error } = await sb
+        .from('trainee_progress')
+        .select('*')
+        .eq('user_email', email)
+        .maybeSingle();
+
+      if (error) {
+        console.error('[GuzoGo Storage] loadTraineeRowForTrainerRemote error:', error);
+        return {
+          ok: false,
+          state: createDefaultLearnerState(email, meta),
+          error: error.message,
+        };
+      }
+
+      const remoteRow = data as DbProgressRow | null;
+      const resolved = mergeProgressPayload(email, meta, remoteRow);
+      return { ok: true, state: resolved };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load student record.';
+      console.error('[GuzoGo Storage] loadTraineeRowForTrainerRemote exception:', err);
+      return {
+        ok: false,
+        state: createDefaultLearnerState(email, meta),
+        error: msg,
+      };
+    }
+  },
+
+  /**
+   * Fetches ALL users (role = 'trainee') and ALL rows from `trainee_progress` in parallel,
+   * indexes progress inside a `Map<string, DbProgressRow>` keyed by `row.user_email.trim().toLowerCase()`,
+   * and maps each student strictly by `progressMap.get(email)` without ever falling back across rows.
+   */
+  async fetchTrainerCohortRemote(modules: CourseModule[] = COURSE_MODULES): Promise<{
     ok: boolean;
     users: ManagedUser[];
     traineeStates: Record<string, LearnerState>;
@@ -1160,8 +1395,9 @@ export const storageService = {
       localUsers
         .filter((u) => u.role === 'trainee')
         .forEach((u) => {
-          map[u.email] = {
-            ...this.loadUserState(u.email),
+          const email = normalizeEmail(u.email);
+          map[email] = {
+            ...this.loadUserState(email),
             remoteSynced: false,
           };
         });
@@ -1171,10 +1407,11 @@ export const storageService = {
     const config = getSupabaseConfigStatus();
     const sb = getSupabaseClient();
     if (!sb) {
+      const fallbackStates = buildLocalFallback();
       return {
         ok: false,
         users: localUsers,
-        traineeStates: buildLocalFallback(),
+        traineeStates: fallbackStates,
         syncedAt,
         error: config.error || 'Missing Supabase configuration.',
       };
@@ -1183,7 +1420,7 @@ export const storageService = {
     try {
       const [usersRes, progressRes] = await Promise.all([
         sb.from('users').select('*').order('created_at', { ascending: true }),
-        sb.from('trainee_progress').select('user_email, progress_json, last_active_at, updated_at'),
+        sb.from('trainee_progress').select('*'),
       ]);
 
       const err = usersRes.error || progressRes.error;
@@ -1201,22 +1438,28 @@ export const storageService = {
       const mappedUsers = ((usersRes.data || []) as DbUserRow[]).map(mapDbRowToManagedUser);
       this.saveUsers(mappedUsers);
 
-      const progressByEmail = new Map<string, DbProgressRow>();
+      const progressMap = new Map<string, DbProgressRow>();
       ((progressRes.data || []) as DbProgressRow[]).forEach((row) => {
-        progressByEmail.set(normalizeEmail(row.user_email), row);
+        const key = normalizeEmail(row.user_email);
+        if (key) progressMap.set(key, row);
       });
 
       const traineeStates: Record<string, LearnerState> = {};
       mappedUsers
         .filter((u) => u.role === 'trainee')
         .forEach((u) => {
-          const remoteRow = progressByEmail.get(normalizeEmail(u.email));
-          const merged = mergeProgressPayload(u.email, u, remoteRow);
-          traineeStates[u.email] = merged;
+          const email = normalizeEmail(u.email);
+          const remoteRow = progressMap.get(email) || null;
+          const resolved = remoteRow
+            ? mergeProgressPayload(email, u, remoteRow)
+            : createDefaultLearnerState(email, u);
+          traineeStates[email] = resolved;
           if (remoteRow) {
-            this.saveUserState(u.email, merged);
+            this.saveUserState(email, resolved);
           }
         });
+
+      logCohortDiagnostics(mappedUsers, traineeStates, modules);
 
       return {
         ok: true,
@@ -1240,67 +1483,88 @@ export const storageService = {
   async saveUserStateRemote(
     emailInput: string,
     state: LearnerState
-  ): Promise<{ ok: boolean; error?: string; lastActiveAt: string }> {
-    const email = normalizeEmail(emailInput);
-    const nowIso = new Date().toISOString();
+  ): Promise<{ ok: boolean; error?: string; lastActiveAt?: string }> {
+    const normalizedEmail = normalizeEmail(emailInput);
+    if (!normalizedEmail || normalizedEmail === 'trainer-preview@guzogo.com') {
+      const msg = `Invalid target email (${normalizedEmail || 'empty'}) for trainee progress write.`;
+      console.error(`[GuzoGo Storage] ${msg}`);
+      return { ok: false, error: msg };
+    }
+
+    if (normalizeEmail(state.userEmail) !== normalizedEmail) {
+      const msg = `Security mismatch blocked: progress.user_email (${state.userEmail}) !== target (${normalizedEmail}).`;
+      console.error(`[GuzoGo Storage] ${msg}`);
+      return { ok: false, error: msg };
+    }
+
+    const activeSession = readActiveSessionSafe();
+    if (
+      activeSession &&
+      activeSession.role === 'trainee' &&
+      normalizeEmail(activeSession.email) !== normalizedEmail
+    ) {
+      const msg = `Session isolation guard blocked cross-account write: session (${activeSession.email}) !== target (${normalizedEmail}).`;
+      console.error(`[GuzoGo Storage] ${msg}`);
+      return { ok: false, error: msg };
+    }
+
+    const active = hasGenuineTraineeActivity(state);
+    const activeTimestamp = active ? new Date().toISOString() : undefined;
+
     const payload: LearnerState = {
-      ...state,
-      userEmail: email,
-      lastActiveAt: nowIso,
+      ...cloneValue(state),
+      userEmail: normalizedEmail,
+      lastActiveAt: activeTimestamp,
     };
 
     const sb = getSupabaseClient();
     if (!sb) {
-      this.saveUserState(email, { ...payload, remoteSynced: false });
-      return { ok: true, lastActiveAt: nowIso };
+      this.saveUserState(normalizedEmail, { ...payload, remoteSynced: false });
+      return { ok: true, lastActiveAt: activeTimestamp };
     }
 
     try {
-      const { error } = await sb.from('trainee_progress').upsert(
-        {
-          user_email: email,
-          progress_json: { ...payload, remoteSynced: true },
-          last_active_at: nowIso,
-        },
-        { onConflict: 'user_email' }
+      const syncedPayload: LearnerState = { ...payload, remoteSynced: true };
+      const { error } = await upsertTraineeProgressRow(
+        sb,
+        normalizedEmail,
+        syncedPayload,
+        activeTimestamp || null
       );
       if (error) {
         console.error('[GuzoGo Storage] saveUserStateRemote error:', error);
-        this.saveUserState(email, payload);
-        return { ok: false, error: error.message, lastActiveAt: nowIso };
+        this.saveUserState(normalizedEmail, payload);
+        return { ok: false, error: error.message, lastActiveAt: activeTimestamp };
       }
-      this.saveUserState(email, { ...payload, remoteSynced: true });
-      return { ok: true, lastActiveAt: nowIso };
+      this.saveUserState(normalizedEmail, syncedPayload);
+      return { ok: true, lastActiveAt: activeTimestamp };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Network error syncing progress.';
       console.error('[GuzoGo Storage] saveUserStateRemote exception:', err);
-      this.saveUserState(email, payload);
-      return { ok: false, error: msg, lastActiveAt: nowIso };
+      this.saveUserState(normalizedEmail, payload);
+      return { ok: false, error: msg, lastActiveAt: activeTimestamp };
     }
   },
 
   async resetUserStateRemote(
     emailInput: string
   ): Promise<{ ok: true; state: LearnerState } | { ok: false; message: string }> {
-    const email = normalizeEmail(emailInput);
-    const dirMeta = this.findUserByEmail(email);
-    const nowIso = new Date().toISOString();
+    const normalizedEmail = normalizeEmail(emailInput);
+    const dirMeta = this.findUserByEmail(normalizedEmail);
     const sb = getSupabaseClient();
     const fresh: LearnerState = {
-      ...createDefaultLearnerState(email, dirMeta),
-      lastActiveAt: nowIso,
+      ...createDefaultLearnerState(normalizedEmail, dirMeta),
+      lastActiveAt: undefined,
       remoteSynced: Boolean(sb),
     };
 
     if (sb) {
       try {
-        const { error } = await sb.from('trainee_progress').upsert(
-          {
-            user_email: email,
-            progress_json: fresh,
-            last_active_at: nowIso,
-          },
-          { onConflict: 'user_email' }
+        const { error } = await upsertTraineeProgressRow(
+          sb,
+          normalizedEmail,
+          fresh,
+          null
         );
         if (error) {
           console.error('[GuzoGo Storage] resetUserStateRemote error:', error);
@@ -1315,14 +1579,18 @@ export const storageService = {
       }
     }
 
-    this.saveUserState(email, fresh);
+    this.saveUserState(normalizedEmail, fresh);
     return { ok: true, state: fresh };
   },
 
   /**
-   * Subscribes Trainer Workspace to live Postgres changes on `trainee_progress` and `users`.
+   * Subscribes Trainer Workspace to live Postgres changes on `trainee_progress` and `users`,
+   * exposing `payload.new.user_email` / `payload.old.user_email` so the matching row refreshes accurately.
    */
-  subscribeToCohortRealtime(onChange: () => void): () => void {
+  subscribeToCohortRealtime(
+    onProgressEvent: (changedEmail: string | null) => void,
+    onUserEvent?: (changedEmail: string | null) => void
+  ): () => void {
     const sb = getSupabaseClient();
     if (!sb) return () => {};
 
@@ -1331,12 +1599,26 @@ export const storageService = {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'trainee_progress' },
-        () => onChange()
+        (payload) => {
+          const newRec = payload.new as { user_email?: string } | null;
+          const oldRec = payload.old as { user_email?: string } | null;
+          const rawEmail = newRec?.user_email || oldRec?.user_email || null;
+          onProgressEvent(rawEmail ? normalizeEmail(rawEmail) : null);
+        }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'users' },
-        () => onChange()
+        (payload) => {
+          const newRec = payload.new as { email?: string } | null;
+          const oldRec = payload.old as { email?: string } | null;
+          const rawEmail = newRec?.email || oldRec?.email || null;
+          if (onUserEvent) {
+            onUserEvent(rawEmail ? normalizeEmail(rawEmail) : null);
+          } else {
+            onProgressEvent(null);
+          }
+        }
       )
       .subscribe();
 

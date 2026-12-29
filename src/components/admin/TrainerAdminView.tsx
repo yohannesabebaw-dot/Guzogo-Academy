@@ -31,7 +31,11 @@ import {
 import { useLms } from '../../context/LmsContext';
 import { REAL_PLATFORMS } from '../../data/platforms';
 import { getUnseenQuestionCount } from '../../services/quizEngine';
-import { createDefaultLearnerState } from '../../services/storage';
+import { computeTraineeProgressMetrics } from '../../services/progressMetrics';
+import {
+  createDefaultLearnerState,
+  normalizeEmail,
+} from '../../services/storage';
 import {
   deriveDisplayNameFromEmail,
   sanitizeEmailInput,
@@ -40,7 +44,6 @@ import {
 import {
   AccountProvisionStatus,
   AdminRouteTab,
-  CourseModule,
   LearnerState,
   ManagedUser,
   UserRole,
@@ -49,98 +52,6 @@ import {
 import { RadioDropdown } from '../ui/RadioDropdown';
 import { CourseCmsPanel } from './CourseCmsPanel';
 import { QuestionBankPanel } from './QuestionBankPanel';
-
-function computeTraineeSummary(st: LearnerState, modules: CourseModule[]) {
-  const totalPages = modules.reduce((sum, m) => sum + m.pages.length, 0);
-  let highestUnlocked = 1;
-  let completedMods = 0;
-  let passedPages = 0;
-
-  for (const mod of modules) {
-    let modDone = true;
-    for (const p of mod.pages) {
-      let ok = false;
-      if (p.quiz) {
-        const prog = st.lessonProgress[p.id];
-        const passedQuiz = prog ? prog.passed : Boolean(st.quizAttempts[p.id]?.passed);
-        const signOffId = p.quiz.requireTrainerPlatformSignOff;
-        const verified = !signOffId || st.platformAccounts[signOffId].trainerVerified;
-        ok = passedQuiz && verified && st.completedPageIds.includes(p.id);
-      } else if (p.showFinalExamEntry) {
-        ok = st.day15ExamResult?.passed === true;
-      } else {
-        ok = st.completedPageIds.includes(p.id);
-      }
-      if (ok) passedPages += 1;
-      else modDone = false;
-    }
-    if (modDone) {
-      completedMods += 1;
-      if (mod.number === highestUnlocked && mod.number < modules.length) {
-        highestUnlocked = mod.number + 1;
-      }
-    }
-  }
-  highestUnlocked = Math.max(highestUnlocked, st.trainerUnlockedUpToModule || 1);
-
-  const scoreList = Object.values(st.quizScores).map((s) => s.score);
-  const avgScore = scoreList.length
-    ? Math.round(scoreList.reduce((a, b) => a + b, 0) / scoreList.length)
-    : 0;
-  const accountsReady = Object.values(st.platformAccounts).filter(
-    (a) => a.status === 'Account Created' || a.status === 'Verified'
-  ).length;
-  const overallPct = totalPages ? Math.round((passedPages / totalPages) * 100) : 0;
-
-  const activeMod =
-    modules.find((m) => m.number === Math.min(modules.length, highestUnlocked)) ||
-    modules[0];
-  const currentPageObj = activeMod?.pages.find((p) => {
-    if (p.quiz) {
-      const prog = st.lessonProgress[p.id];
-      return !(prog ? prog.passed : Boolean(st.quizAttempts[p.id]?.passed)) || !st.completedPageIds.includes(p.id);
-    }
-    if (p.showFinalExamEntry) return st.day15ExamResult?.passed !== true;
-    return !st.completedPageIds.includes(p.id);
-  }) || activeMod?.pages[0];
-
-  const totalAttemptsCount = Object.values(st.lessonProgress).reduce(
-    (acc, lp) => acc + (lp.attempts?.length || 0),
-    0
-  );
-  const notStarted =
-    passedPages === 0 &&
-    totalAttemptsCount === 0 &&
-    st.confirmedCompletionPages.length === 0;
-  const allCompleted =
-    (totalPages > 0 && passedPages >= totalPages) || Boolean(st.day15ExamResult?.passed);
-
-  return {
-    highestUnlocked,
-    currentPageNumber: currentPageObj?.pageNumber || 1,
-    currentPageTitle: currentPageObj?.title || '',
-    completedMods,
-    passedPages,
-    totalPages,
-    overallPct,
-    avgScore,
-    accountsReady,
-    notStarted,
-    allCompleted,
-    progressState: allCompleted
-      ? 'Completed'
-      : notStarted
-      ? 'Not Started'
-      : 'In Progress',
-    certStatus: st.day15ExamResult?.passed
-      ? `Certified (${st.day15ExamResult.overallScore}%)`
-      : st.day15ExamResult
-      ? `Attempted (${st.day15ExamResult.overallScore}%)`
-      : notStarted
-      ? 'Not Started'
-      : 'In Progress',
-  };
-}
 
 function formatSyncTime(iso?: string | null): string {
   if (!iso) return '—';
@@ -195,6 +106,7 @@ export const TrainerAdminView: React.FC = () => {
     deleteManagedUser,
     allTraineeStates,
     refreshAllTraineeStates,
+    loadSingleTraineeForInspect,
     enterTrainerPreview,
     updateTraineePlatformStatus,
     updateTraineePlatformVerified,
@@ -266,22 +178,47 @@ export const TrainerAdminView: React.FC = () => {
     [liveModules]
   );
 
+  // Progress indexed strictly inside a Map keyed by row.user_email.trim().toLowerCase()
+  const progressMap = useMemo(() => {
+    const map = new Map<string, LearnerState>();
+    Object.entries(allTraineeStates).forEach(([key, val]) => {
+      if (val) {
+        map.set(normalizeEmail(val.userEmail || key), val);
+      }
+    });
+    return map;
+  }, [allTraineeStates]);
+
+  const [resetConfirmTarget, setResetConfirmTarget] = useState<ManagedUser | null>(null);
+  const [isResettingSingle, setIsResettingSingle] = useState(false);
+
+  const openInspectDrawer = (emailInput: string) => {
+    const clean = normalizeEmail(emailInput);
+    setDrawerTraineeEmail(clean);
+    setExpandedAttemptKey(null);
+    void loadSingleTraineeForInspect(clean);
+  };
+
   // Ensure selectedTraineeEmail stays valid if a user was deleted
-  const effectiveSelectedTraineeEmail = allTraineeStates[selectedTraineeEmail]
-    ? selectedTraineeEmail
-    : traineeUsers[0]?.email || '';
+  const normalizedSelectedEmail = normalizeEmail(selectedTraineeEmail);
+  const effectiveSelectedTraineeEmail = progressMap.has(normalizedSelectedEmail)
+    ? normalizedSelectedEmail
+    : normalizeEmail(traineeUsers[0]?.email || '');
   const selectedTrainee = effectiveSelectedTraineeEmail
-    ? allTraineeStates[effectiveSelectedTraineeEmail]
-    : undefined;
-  const drawerTrainee = drawerTraineeEmail
-    ? allTraineeStates[drawerTraineeEmail] ||
+    ? progressMap.get(effectiveSelectedTraineeEmail) ||
       createDefaultLearnerState(
-        drawerTraineeEmail,
-        users.find((u) => u.email === drawerTraineeEmail)
+        effectiveSelectedTraineeEmail,
+        traineeUsers.find((u) => normalizeEmail(u.email) === effectiveSelectedTraineeEmail)
       )
     : undefined;
-  const drawerUser = drawerTraineeEmail
-    ? users.find((u) => u.email === drawerTraineeEmail)
+
+  const normalizedDrawerEmail = drawerTraineeEmail ? normalizeEmail(drawerTraineeEmail) : null;
+  const drawerUser = normalizedDrawerEmail
+    ? users.find((u) => normalizeEmail(u.email) === normalizedDrawerEmail)
+    : undefined;
+  const drawerTrainee = normalizedDrawerEmail
+    ? progressMap.get(normalizedDrawerEmail) ||
+      createDefaultLearnerState(normalizedDrawerEmail, drawerUser)
     : undefined;
   const [expandedAttemptKey, setExpandedAttemptKey] = useState<string | null>(null);
 
@@ -294,36 +231,44 @@ export const TrainerAdminView: React.FC = () => {
       rubric.closingAndDocumentation
     : 0;
 
-  // Overview KPIs computed across all active trainees
+  // Overview KPIs computed strictly across distinct active trainees using each trainee's isolated record
   const overviewStats = useMemo(() => {
-    const summaries = activeTraineeUsers.map((u) => ({
-      user: u,
-      state: allTraineeStates[u.email],
-      summary: allTraineeStates[u.email]
-        ? computeTraineeSummary(allTraineeStates[u.email], liveModules)
-        : null,
-    }));
-    const valid = summaries.filter((s) => s.summary !== null);
-    const avgCompletion = valid.length
-      ? Math.round(
-          valid.reduce((acc, s) => acc + (s.summary?.overallPct || 0), 0) / valid.length
-        )
+    const distinctSeen = new Set<string>();
+    const rows = activeTraineeUsers
+      .filter((u) => {
+        const email = normalizeEmail(u.email);
+        if (!email || distinctSeen.has(email)) return false;
+        distinctSeen.add(email);
+        return true;
+      })
+      .map((u) => {
+        const email = normalizeEmail(u.email);
+        const st = progressMap.get(email) || createDefaultLearnerState(email, u);
+        return {
+          user: u,
+          state: st,
+          metrics: computeTraineeProgressMetrics(st, liveModules),
+        };
+      });
+
+    const avgCompletion = rows.length
+      ? Math.round(rows.reduce((acc, r) => acc + r.metrics.overallPct, 0) / rows.length)
       : 0;
-    const pendingCerts = valid.filter(
-      (s) => !s.state?.day15ExamResult?.passed
-    ).length;
-    const pendingAccounts = valid.reduce(
-      (acc, s) => acc + (3 - (s.summary?.accountsReady || 0)),
+    const completedCount = rows.filter((r) => r.metrics.isCourseCompleted).length;
+    const pendingCerts = rows.filter((r) => !r.state.day15ExamResult?.passed).length;
+    const pendingAccounts = rows.reduce(
+      (acc, r) => acc + (3 - r.metrics.accountsReadyCount),
       0
     );
     return {
-      activeStudents: activeTraineeUsers.length,
+      activeStudents: rows.length,
       activeTrainers: activeTrainerUsers.length,
+      completedCount,
       avgCompletion,
       pendingCerts,
       pendingAccounts,
     };
-  }, [activeTraineeUsers, activeTrainerUsers, allTraineeStates, liveModules]);
+  }, [activeTraineeUsers, activeTrainerUsers, progressMap, liveModules]);
 
   // Recent Quiz Activity Feed across all trainees
   const recentActivity = useMemo(() => {
@@ -338,12 +283,13 @@ export const TrainerAdminView: React.FC = () => {
     }[] = [];
 
     traineeUsers.forEach((u) => {
-      const st = allTraineeStates[u.email];
+      const email = normalizeEmail(u.email);
+      const st = progressMap.get(email);
       if (!st) return;
-      Object.values(st.lessonProgress).forEach((prog) => {
-        prog.attempts.forEach((att) => {
+      Object.values(st.lessonProgress || {}).forEach((prog) => {
+        (prog.attempts || []).forEach((att) => {
           items.push({
-            email: u.email,
+            email,
             name: u.fullName,
             lessonId: prog.lessonId,
             attemptNumber: att.attemptNumber,
@@ -358,7 +304,7 @@ export const TrainerAdminView: React.FC = () => {
     return items
       .sort((a, b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime())
       .slice(0, 8);
-  }, [traineeUsers, allTraineeStates]);
+  }, [traineeUsers, progressMap]);
 
   const filteredStudents = useMemo(() => {
     return traineeUsers.filter((u) => {
@@ -726,7 +672,7 @@ export const TrainerAdminView: React.FC = () => {
                     {overviewStats.activeStudents}
                   </div>
                   <div className="mt-1 text-xs text-brand-muted">
-                    {traineeUsers.length} total registered
+                    {overviewStats.completedCount} completed · {traineeUsers.length} total
                   </div>
                 </div>
                 <div className="rounded-2xl border border-brand-border bg-white p-5 shadow-card">
@@ -919,15 +865,16 @@ export const TrainerAdminView: React.FC = () => {
                         </tr>
                       ) : (
                         filteredStudents.map((u) => {
+                          const normalizedStudentEmail = normalizeEmail(u.email);
                           const st =
-                            allTraineeStates[u.email] ||
-                            createDefaultLearnerState(u.email, u);
-                          const sum = computeTraineeSummary(st, liveModules);
-                          const relAgo = formatRelativeAgo(st.lastActiveAt);
+                            progressMap.get(normalizedStudentEmail) ||
+                            createDefaultLearnerState(normalizedStudentEmail, u);
+                          const sum = computeTraineeProgressMetrics(st, liveModules);
+                          const relAgo = formatRelativeAgo(sum.lastActiveAt);
                           return (
                             <tr
-                              key={u.email}
-                              onClick={() => setDrawerTraineeEmail(u.email)}
+                              key={normalizedStudentEmail}
+                              onClick={() => openInspectDrawer(normalizedStudentEmail)}
                               className="group hover:bg-brand-blue-tint/35 cursor-pointer transition-colors"
                             >
                               <td className="py-3.5 px-3.5 max-w-[215px]">
@@ -935,7 +882,7 @@ export const TrainerAdminView: React.FC = () => {
                                   {u.fullName}
                                 </div>
                                 <div className="text-xs font-mono text-brand-muted truncate">
-                                  {u.email}
+                                  {normalizedStudentEmail}
                                 </div>
                                 {u.cohortNote && (
                                   <div className="text-[11px] text-brand-muted mt-0.5 truncate">
@@ -954,9 +901,9 @@ export const TrainerAdminView: React.FC = () => {
                                   {u.status}
                                 </span>
                               </td>
-                              <td className="py-3.5 px-3 min-w-[140px] max-w-[180px]">
+                              <td className="py-3.5 px-3 min-w-[145px] max-w-[190px]">
                                 <div className="font-bold text-brand-blue whitespace-nowrap">
-                                  M{sum.highestUnlocked} · Page {sum.currentPageNumber}
+                                  {sum.currentStepLabel}
                                 </div>
                                 {sum.currentPageTitle && (
                                   <div
@@ -969,7 +916,7 @@ export const TrainerAdminView: React.FC = () => {
                               </td>
                               <td className="py-3.5 px-3 whitespace-nowrap">
                                 <div className="font-bold text-brand-blue">
-                                  {sum.passedPages}/{sum.totalPages} ({sum.overallPct}%)
+                                  {sum.passedCount}/{sum.totalPages} ({sum.overallPct}%)
                                 </div>
                                 <div className="w-20 h-1.5 rounded-full bg-brand-blue-tint overflow-hidden mt-1">
                                   <div
@@ -979,13 +926,13 @@ export const TrainerAdminView: React.FC = () => {
                                 </div>
                               </td>
                               <td className="py-3.5 px-2.5 font-bold text-brand-blue whitespace-nowrap">
-                                {sum.avgScore ? `${sum.avgScore}%` : '—'}
+                                {sum.avgQuizScore !== null ? `${sum.avgQuizScore}%` : '—'}
                               </td>
                               <td className="py-3.5 px-3 text-xs text-brand-muted whitespace-nowrap">
-                                {st.lastActiveAt ? (
+                                {sum.lastActiveAt ? (
                                   <div>
                                     <div className="font-mono text-brand-blue font-semibold">
-                                      {formatDateTime(st.lastActiveAt)}
+                                      {formatDateTime(sum.lastActiveAt)}
                                     </div>
                                     {relAgo && (
                                       <div className="text-[11px] text-brand-muted">{relAgo}</div>
@@ -1013,7 +960,7 @@ export const TrainerAdminView: React.FC = () => {
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    setDrawerTraineeEmail(u.email);
+                                    openInspectDrawer(normalizedStudentEmail);
                                   }}
                                   className="px-3.5 py-2 rounded-xl bg-brand-blue text-white text-xs font-bold hover:bg-brand-blue-dark whitespace-nowrap"
                                 >
@@ -1269,7 +1216,7 @@ export const TrainerAdminView: React.FC = () => {
                       <span>Approve Day 14 Reverse Shadowing Pre-Release Sign-Off</span>
                     </label>
                     <span className="px-3 py-1 rounded-full bg-brand-blue-tint text-brand-blue text-xs font-bold">
-                      {computeTraineeSummary(selectedTrainee, liveModules).certStatus}
+                      {computeTraineeProgressMetrics(selectedTrainee, liveModules).certStatus}
                     </span>
                   </div>
 
@@ -1420,11 +1367,17 @@ export const TrainerAdminView: React.FC = () => {
                 <h2 className="text-2xl font-bold text-brand-blue">
                   {drawerUser.fullName}
                 </h2>
-                <div className="flex flex-wrap items-center gap-3 text-xs text-brand-muted">
-                  <span className="font-mono">{drawerUser.email}</span>
-                  <span className="inline-flex items-center gap-1">
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                  <span className="px-3 py-1 rounded-full bg-brand-blue text-white font-mono font-bold">
+                    {normalizeEmail(drawerUser.email)}
+                  </span>
+                  <span className="inline-flex items-center gap-1 text-brand-muted">
                     <Clock className="w-3.5 h-3.5" />
-                    Last active: {formatDateTime(drawerTrainee.lastActiveAt)}
+                    Last active:{' '}
+                    {(() => {
+                      const dm = computeTraineeProgressMetrics(drawerTrainee, liveModules);
+                      return dm.lastActiveAt ? formatDateTime(dm.lastActiveAt) : 'Not Started';
+                    })()}
                   </span>
                 </div>
               </div>
@@ -1443,7 +1396,7 @@ export const TrainerAdminView: React.FC = () => {
 
             {renderSyncErrorBanner()}
 
-            {/* Lock Override & Progress Reset */}
+            {/* Lock Override & Confirmation-Guarded Single-Trainee Reset */}
             <div className="rounded-2xl border border-brand-border bg-brand-blue-tint p-5 flex flex-wrap items-end justify-between gap-4">
               <div className="min-w-[240px]">
                 <RadioDropdown
@@ -1463,28 +1416,27 @@ export const TrainerAdminView: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => {
-                  void resetTraineeAccount(drawerUser.email);
-                }}
+                onClick={() => setResetConfirmTarget(drawerUser)}
                 className="px-4 py-3 rounded-xl bg-white border border-brand-border text-sm font-bold text-brand-blue hover:bg-brand-yellow hover:border-brand-yellow inline-flex items-center gap-2 min-h-[46px]"
               >
                 <RotateCcw className="w-4 h-4" />
-                <span>Reset Progress to Module 1</span>
+                <span>Reset This Trainee Only</span>
               </button>
             </div>
 
             {/* Top Drawer Location, Progress Bar, Avg Quiz & Last Active Strip */}
             {(() => {
-              const drawerSum = computeTraineeSummary(drawerTrainee, liveModules);
+              const drawerSum = computeTraineeProgressMetrics(drawerTrainee, liveModules);
+              const drawerRelAgo = formatRelativeAgo(drawerSum.lastActiveAt);
               return (
                 <div className="space-y-6">
                   <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     <div className="rounded-xl border border-brand-border bg-white p-4">
                       <div className="text-[11px] font-bold uppercase text-brand-muted">
-                        Current Location
+                        Current Step (Reached)
                       </div>
                       <div className="mt-1 text-base font-bold text-brand-blue">
-                        Module {drawerSum.highestUnlocked} · Page {drawerSum.currentPageNumber}
+                        {drawerSum.currentStepLabel}
                       </div>
                       <div className="text-xs text-brand-muted truncate mt-0.5">
                         {drawerSum.currentPageTitle || 'Active Step'}
@@ -1493,10 +1445,10 @@ export const TrainerAdminView: React.FC = () => {
 
                     <div className="rounded-xl border border-brand-border bg-white p-4">
                       <div className="text-[11px] font-bold uppercase text-brand-muted">
-                        Overall Progress
+                        Passed / %
                       </div>
                       <div className="mt-1 text-base font-bold text-brand-blue">
-                        {drawerSum.passedPages}/{drawerSum.totalPages} pages ({drawerSum.overallPct}%)
+                        {drawerSum.passedCount}/{drawerSum.totalPages} pages ({drawerSum.overallPct}%)
                       </div>
                       <div className="w-full h-2 rounded-full bg-brand-blue-tint overflow-hidden mt-2">
                         <div
@@ -1508,13 +1460,17 @@ export const TrainerAdminView: React.FC = () => {
 
                     <div className="rounded-xl border border-brand-border bg-white p-4">
                       <div className="text-[11px] font-bold uppercase text-brand-muted">
-                        Average Quiz Score
+                        Avg Quiz Score
                       </div>
                       <div className="mt-1 text-xl font-bold text-brand-blue">
-                        {drawerSum.avgScore ? `${drawerSum.avgScore}%` : '—'}
+                        {drawerSum.avgQuizScore !== null ? `${drawerSum.avgQuizScore}%` : '—'}
                       </div>
                       <div className="text-xs text-brand-muted mt-0.5">
-                        {drawerSum.progressState}
+                        {drawerSum.submittedAttemptsCount > 0
+                          ? `${drawerSum.submittedAttemptsCount} attempt${
+                              drawerSum.submittedAttemptsCount === 1 ? '' : 's'
+                            } · ${drawerSum.progressState}`
+                          : drawerSum.progressState}
                       </div>
                     </div>
 
@@ -1523,10 +1479,12 @@ export const TrainerAdminView: React.FC = () => {
                         Last Active (EAT)
                       </div>
                       <div className="mt-1 text-xs font-mono font-bold text-brand-blue">
-                        {formatDateTime(drawerTrainee.lastActiveAt)}
+                        {drawerSum.lastActiveAt
+                          ? formatDateTime(drawerSum.lastActiveAt)
+                          : 'Not Started'}
                       </div>
                       <div className="text-[11px] text-brand-muted mt-0.5">
-                        {formatRelativeAgo(drawerTrainee.lastActiveAt) || 'No attempts yet'}
+                        {drawerRelAgo || 'No submitted activity yet'}
                       </div>
                     </div>
                   </div>
@@ -1535,98 +1493,66 @@ export const TrainerAdminView: React.FC = () => {
                   <div className="space-y-3">
                     <div className="flex items-center justify-between">
                       <h3 className="text-[18px] font-bold text-brand-blue">
-                        Modules 1–9 Breakdown ({drawerSum.passedPages}/{drawerSum.totalPages} Passed)
+                        Modules 1–9 Breakdown ({drawerSum.passedCount}/{drawerSum.totalPages} Passed)
                       </h3>
                       <span className="text-xs font-bold text-brand-blue">
-                        {drawerSum.completedMods}/{liveModules.length} Modules Complete
+                        {drawerSum.completedModulesCount}/{liveModules.length} Modules Complete
                       </span>
                     </div>
-                    <div className="grid sm:grid-cols-2 gap-3 max-h-[360px] overflow-y-auto pr-1">
-                      {liveModules.map((mod) => {
-                        const modUnlocked = mod.number <= drawerSum.highestUnlocked;
-                        return (
-                          <div
-                            key={mod.id}
-                            className="rounded-xl border border-brand-border bg-white p-3.5 space-y-2"
-                          >
-                            <div className="flex items-center justify-between gap-2 text-xs font-bold text-brand-blue">
-                              <span className="truncate">
-                                M{mod.number}: {mod.title}
-                              </span>
-                              {!modUnlocked && (
-                                <Lock className="w-3.5 h-3.5 text-brand-muted shrink-0" />
-                              )}
-                            </div>
-                            <div className="space-y-1">
-                              {mod.pages.map((p, idx) => {
-                                const prog = drawerTrainee.lessonProgress[p.id];
-                                const scoreRec = drawerTrainee.quizScores[p.id];
-                                const attemptsCount = prog?.attempts?.length || scoreRec?.attempts || 0;
-                                const bestPct = prog?.attempts?.length
-                                  ? prog.bestScorePct
-                                  : scoreRec?.score;
-                                const passed = p.quiz
-                                  ? (prog ? prog.passed : Boolean(drawerTrainee.quizAttempts[p.id]?.passed)) &&
-                                    drawerTrainee.completedPageIds.includes(p.id)
-                                  : p.showFinalExamEntry
-                                  ? drawerTrainee.day15ExamResult?.passed === true
-                                  : drawerTrainee.completedPageIds.includes(p.id);
-                                const prevPage = idx > 0 ? mod.pages[idx - 1] : null;
-                                const prevPassed = !prevPage
-                                  ? true
-                                  : prevPage.quiz
-                                  ? drawerTrainee.completedPageIds.includes(prevPage.id) &&
-                                    Boolean(
-                                      drawerTrainee.lessonProgress[prevPage.id]?.passed ||
-                                        drawerTrainee.quizAttempts[prevPage.id]?.passed
-                                    )
-                                  : drawerTrainee.completedPageIds.includes(prevPage.id);
-                                const statusLabel = passed
-                                  ? 'Passed'
-                                  : modUnlocked && prevPassed
-                                  ? 'Current'
-                                  : 'Locked';
-                                return (
-                                  <div
-                                    key={p.id}
-                                    className="flex items-center justify-between gap-2 text-xs py-1.5 px-2.5 rounded-lg bg-brand-blue-tint/45"
-                                  >
-                                    <div className="min-w-0 flex-1">
-                                      <div className="truncate font-semibold text-brand-ink">
-                                        P{p.pageNumber}. {p.title}
-                                      </div>
-                                      {p.quiz && (
-                                        <div className="text-[10px] text-brand-muted font-mono">
-                                          {attemptsCount > 0
-                                            ? `Best: ${bestPct ?? 0}% · ${attemptsCount} attempt${
-                                                attemptsCount === 1 ? '' : 's'
-                                              }`
-                                            : '0 attempts'}
-                                        </div>
-                                      )}
-                                    </div>
-                                    <span
-                                      className={`px-2 py-0.5 rounded-full font-bold shrink-0 inline-flex items-center gap-1 ${
-                                        statusLabel === 'Passed'
-                                          ? 'bg-brand-yellow text-brand-blue'
-                                          : statusLabel === 'Current'
-                                          ? 'bg-brand-blue text-white'
-                                          : 'bg-white border border-brand-border text-brand-muted'
-                                      }`}
-                                    >
-                                      {statusLabel === 'Passed' && (
-                                        <CheckCircle2 className="w-3 h-3" />
-                                      )}
-                                      {statusLabel === 'Locked' && <Lock className="w-3 h-3" />}
-                                      <span>{statusLabel}</span>
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                            </div>
+                    <div className="grid sm:grid-cols-2 gap-3 max-h-[380px] overflow-y-auto pr-1">
+                      {drawerSum.moduleBreakdown.map((mod) => (
+                        <div
+                          key={mod.moduleId}
+                          className="rounded-xl border border-brand-border bg-white p-3.5 space-y-2"
+                        >
+                          <div className="flex items-center justify-between gap-2 text-xs font-bold text-brand-blue">
+                            <span className="truncate">
+                              M{mod.moduleNumber}: {mod.title}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-brand-blue-tint text-brand-blue text-[11px] font-bold shrink-0">
+                              {mod.passedCount} / {mod.totalPages} passed
+                            </span>
                           </div>
-                        );
-                      })}
+                          <div className="space-y-1">
+                            {mod.pages.map((p) => (
+                              <div
+                                key={p.pageId}
+                                className="flex items-center justify-between gap-2 text-xs py-1.5 px-2.5 rounded-lg bg-brand-blue-tint/45"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-semibold text-brand-ink">
+                                    P{p.pageNumber}. {p.title}
+                                  </div>
+                                  {p.hasQuiz && (
+                                    <div className="text-[10px] text-brand-muted font-mono">
+                                      {p.attemptsCount > 0
+                                        ? `Best: ${p.bestScorePct ?? 0}% · ${p.attemptsCount} attempt${
+                                            p.attemptsCount === 1 ? '' : 's'
+                                          }`
+                                        : 'Best: — · 0 attempts'}
+                                    </div>
+                                  )}
+                                </div>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full font-bold shrink-0 inline-flex items-center gap-1 ${
+                                    p.status === 'Passed'
+                                      ? 'bg-brand-yellow text-brand-blue'
+                                      : p.status === 'Current'
+                                      ? 'bg-brand-blue text-white'
+                                      : 'bg-white border border-brand-border text-brand-muted'
+                                  }`}
+                                >
+                                  {p.status === 'Passed' && (
+                                    <CheckCircle2 className="w-3 h-3" />
+                                  )}
+                                  {p.status === 'Locked' && <Lock className="w-3 h-3" />}
+                                  <span>{p.status}</span>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 </div>
@@ -2063,6 +1989,47 @@ export const TrainerAdminView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* RESET SINGLE TRAINEE CONFIRMATION MODAL */}
+      {resetConfirmTarget && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-brand-blue/45 backdrop-blur-[1px]">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-brand-border shadow-2xl p-6 space-y-4">
+            <h3 className="text-lg font-bold text-brand-blue">Reset This Trainee Only?</h3>
+            <p className="text-sm text-brand-muted leading-relaxed">
+              This will reset progress, quiz attempts, and unlocked modules back to{' '}
+              <strong>Module 1 · Page 1 (0%)</strong> strictly for{' '}
+              <strong>{resetConfirmTarget.fullName}</strong> (
+              <span className="font-mono text-brand-blue">
+                {normalizeEmail(resetConfirmTarget.email)}
+              </span>
+              ). All other students remain untouched.
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isResettingSingle}
+                onClick={() => setResetConfirmTarget(null)}
+                className="px-4 py-2 rounded-xl border border-brand-border text-sm font-bold text-brand-blue"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isResettingSingle}
+                onClick={async () => {
+                  setIsResettingSingle(true);
+                  await resetTraineeAccount(normalizeEmail(resetConfirmTarget.email));
+                  setIsResettingSingle(false);
+                  setResetConfirmTarget(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-brand-blue text-white text-sm font-bold hover:bg-brand-blue-dark disabled:opacity-50"
+              >
+                {isResettingSingle ? 'Resetting...' : 'Confirm Reset'}
+              </button>
+            </div>
           </div>
         </div>
       )}

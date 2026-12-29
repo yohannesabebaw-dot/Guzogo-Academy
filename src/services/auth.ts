@@ -3,8 +3,8 @@ import {
   OtpRequestResult,
   OtpVerifyResult,
 } from '../types/lms';
-import { validateEmail } from '../utils/emailValidation';
-import { normalizeEmail, storageService } from './storage';
+import { normalizeEmail, validateEmail } from '../utils/emailValidation';
+import { storageService } from './storage';
 
 const SESSION_STORAGE_KEY = 'guzogo_academy:session';
 

@@ -20,6 +20,7 @@ import {
   gradeLessonAttempt,
   prepareNextAttemptDraw,
 } from '../services/quizEngine';
+import { computeTraineeProgressMetrics } from '../services/progressMetrics';
 import {
   createDefaultLearnerState,
   normalizeEmail,
@@ -133,6 +134,7 @@ interface LmsContextValue {
   ) => Promise<{ ok: true; users: ManagedUser[] } | { ok: false; message: string }>;
   allTraineeStates: Record<string, LearnerState>;
   refreshAllTraineeStates: () => Promise<void>;
+  loadSingleTraineeForInspect: (email: string) => Promise<void>;
   updateTraineePlatformStatus: (
     email: string,
     platformId: PlatformId,
@@ -310,13 +312,14 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const hydratedAdminRef = useRef(false);
   const hydratedTraineeEmailRef = useRef<string | null>(null);
+  const activeAuthEpochRef = useRef(0);
 
   const refreshAllTraineeStates = useCallback(async () => {
     setIsRefreshingCohort(true);
     try {
       const [status, cohort] = await Promise.all([
         storageService.checkSyncStatus(),
-        storageService.fetchTrainerCohortRemote(),
+        storageService.fetchTrainerCohortRemote(liveModules),
       ]);
       setSyncStatus(status);
       setUsers(cohort.users);
@@ -330,34 +333,55 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } finally {
       setIsRefreshingCohort(false);
     }
-  }, []);
+  }, [liveModules]);
+
+  const loadSingleTraineeForInspect = useCallback(
+    async (emailInput: string) => {
+      const clean = normalizeEmail(emailInput);
+      if (!clean) return;
+      const meta = users.find((u) => normalizeEmail(u.email) === clean);
+      const res = await storageService.loadTraineeRowForTrainerRemote(clean, meta);
+      setAllTraineeStates((prev) => ({
+        ...prev,
+        [clean]: res.state,
+      }));
+      setLastSyncedAt(new Date().toISOString());
+      if (!res.ok && res.error) {
+        setCohortSyncError(`Failed to load ${clean} from Supabase: ${res.error}`);
+      }
+    },
+    [users]
+  );
 
   // Hydrate sync status, directory, CMS overrides & remote session/progress on boot
   useEffect(() => {
     let active = true;
+    const bootEpoch = activeAuthEpochRef.current;
     (async () => {
       const status = await storageService.checkSyncStatus();
-      if (!active) return;
+      if (!active || bootEpoch !== activeAuthEpochRef.current) return;
       setSyncStatus(status);
 
       const remoteAdmin = await storageService.loadAdminStateRemote();
-      if (!active) return;
+      if (!active || bootEpoch !== activeAuthEpochRef.current) return;
       hydratedAdminRef.current = true;
       setAdminState(remoteAdmin);
 
       const verified = await authService.verifySessionRemote();
-      if (!active) return;
+      if (!active || bootEpoch !== activeAuthEpochRef.current) return;
       setSession(verified);
 
       if (verified?.role === 'trainee') {
-        const remoteRes = await storageService.loadUserStateRemote(verified.email);
-        if (!active) return;
-        hydratedTraineeEmailRef.current = verified.email;
+        const cleanEmail = normalizeEmail(verified.email);
+        const remoteRes = await storageService.loadUserStateRemote(cleanEmail);
+        if (!active || bootEpoch !== activeAuthEpochRef.current) return;
+        hydratedTraineeEmailRef.current = cleanEmail;
         setState(remoteRes.state);
         if (!remoteRes.ok && remoteRes.error) {
           setProgressSaveError(`Unable to load remote progress: ${remoteRes.error}`);
         }
       } else if (verified?.role === 'trainer') {
+        hydratedTraineeEmailRef.current = null;
         await refreshAllTraineeStates();
       }
     })();
@@ -366,35 +390,47 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [refreshAllTraineeStates]);
 
-  // Realtime subscription for Trainer View (auto-updates whenever a trainee progresses on any device)
+  // Realtime subscription for Trainer View (filtered by changed user_email on trainee_progress / users)
   useEffect(() => {
     if (session?.role !== 'trainer') return;
-    const unsubscribe = storageService.subscribeToCohortRealtime(() => {
-      void refreshAllTraineeStates();
-    });
+    const unsubscribe = storageService.subscribeToCohortRealtime(
+      (changedEmail) => {
+        if (changedEmail) {
+          void loadSingleTraineeForInspect(changedEmail);
+        } else {
+          void refreshAllTraineeStates();
+        }
+      },
+      () => {
+        void refreshAllTraineeStates();
+      }
+    );
     return () => {
       unsubscribe();
     };
-  }, [session?.role, refreshAllTraineeStates]);
+  }, [session?.role, loadSingleTraineeForInspect, refreshAllTraineeStates]);
 
-  // Persist ONLY real trainee state to guzogo_academy:user:<email> + Supabase; never overwrite trainee records in Trainer Preview
+  // Persist ONLY real trainee state when active session email strictly matches state.userEmail
   useEffect(() => {
     if (session?.role === 'trainee') {
-      if (hydratedTraineeEmailRef.current === session.email) {
-        void storageService.saveUserStateRemote(session.email, state).then((res) => {
+      const sessionEmail = normalizeEmail(session.email);
+      const stateEmail = normalizeEmail(state.userEmail);
+      if (
+        hydratedTraineeEmailRef.current === sessionEmail &&
+        stateEmail === sessionEmail
+      ) {
+        void storageService.saveUserStateRemote(sessionEmail, state).then((res) => {
           if (!res.ok && res.error) {
             setProgressSaveError(`Failed to sync progress to cloud: ${res.error}`);
           } else {
             setProgressSaveError(null);
           }
         });
-      } else {
-        storageService.saveUserState(session.email, state);
+        setAllTraineeStates((prev) => ({
+          ...prev,
+          [sessionEmail]: state,
+        }));
       }
-      setAllTraineeStates((prev) => ({
-        ...prev,
-        [session.email]: state,
-      }));
     }
   }, [session, state]);
 
@@ -649,17 +685,32 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const res = await authService.verifyOtp(emailInput, codeInput);
     if (!res.ok) return res;
 
+    // Immediately clear any prior user's in-memory progress & advance auth epoch before switching
+    activeAuthEpochRef.current += 1;
+    const opEpoch = activeAuthEpochRef.current;
+    const nextEmail = normalizeEmail(res.session.email);
+    hydratedTraineeEmailRef.current = null;
+    setState(
+      res.session.role === 'trainee'
+        ? createDefaultLearnerState(nextEmail)
+        : createDefaultLearnerState('trainer-preview@guzogo.com')
+    );
+    setAllTraineeStates({});
     setSession(res.session);
     setBlockedRouteReason(null);
     setUnlockBanner(null);
+    setProgressSaveError(null);
+    setCohortSyncError(null);
 
     const remoteAdmin = await storageService.loadAdminStateRemote();
+    if (opEpoch !== activeAuthEpochRef.current) return res;
     hydratedAdminRef.current = true;
     setAdminState(remoteAdmin);
 
     if (res.session.role === 'trainee') {
-      const loadedRes = await storageService.loadUserStateRemote(res.session.email);
-      hydratedTraineeEmailRef.current = res.session.email;
+      const loadedRes = await storageService.loadUserStateRemote(nextEmail);
+      if (opEpoch !== activeAuthEpochRef.current) return res;
+      hydratedTraineeEmailRef.current = nextEmail;
       setState(loadedRes.state);
       if (!loadedRes.ok && loadedRes.error) {
         setProgressSaveError(`Unable to load remote progress: ${loadedRes.error}`);
@@ -671,6 +722,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } else {
       hydratedTraineeEmailRef.current = null;
       await refreshAllTraineeStates();
+      if (opEpoch !== activeAuthEpochRef.current) return res;
       setState(createDefaultLearnerState('trainer-preview@guzogo.com'));
       setAdminTabState('overview');
       setActivePageState('admin');
@@ -681,10 +733,16 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const signOut = () => {
+    activeAuthEpochRef.current += 1;
+    hydratedTraineeEmailRef.current = null;
     authService.signOut();
     setSession(null);
+    setState(createDefaultLearnerState(''));
+    setAllTraineeStates({});
     setBlockedRouteReason(null);
     setUnlockBanner(null);
+    setProgressSaveError(null);
+    setCohortSyncError(null);
     setActivePageState('login');
     syncUrl('/login');
   };
@@ -1218,7 +1276,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             setCohortSyncError(`Failed to save trainee update to Supabase: ${res.error}`);
           } else {
             setCohortSyncError(null);
-            setLastSyncedAt(res.lastActiveAt);
+            setLastSyncedAt(res.lastActiveAt || new Date().toISOString());
           }
         });
         return { ...prevMap, [clean]: next };
@@ -1329,24 +1387,16 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return res;
   };
 
-  // Learner Metrics
-  const pagesPassedCount = liveModules.reduce(
-    (sum, m) => sum + m.pages.filter((p) => isPagePassed(m.id, p.id)).length,
-    0
+  // Learner Metrics (computed strictly via shared computeTraineeProgressMetrics)
+  const learnerMetrics = useMemo(
+    () => computeTraineeProgressMetrics(state, liveModules),
+    [state, liveModules]
   );
-  const completedModulesCount = liveModules.filter((m) => isModuleCompleted(m)).length;
-  const overallProgressPct = totalPagesCount
-    ? Math.round((pagesPassedCount / totalPagesCount) * 100)
-    : 0;
-
-  const scoreValues = Object.values(state.quizScores).map((s) => s.score);
-  const avgQuizScore = scoreValues.length
-    ? Math.round(scoreValues.reduce((a, b) => a + b, 0) / scoreValues.length)
-    : 0;
-
-  const accountsReadyCount = Object.values(state.platformAccounts).filter(
-    (acc) => acc.status === 'Account Created' || acc.status === 'Verified'
-  ).length;
+  const pagesPassedCount = learnerMetrics.passedCount;
+  const completedModulesCount = learnerMetrics.completedModulesCount;
+  const overallProgressPct = learnerMetrics.overallPct;
+  const avgQuizScore = learnerMetrics.avgQuizScore ?? 0;
+  const accountsReadyCount = learnerMetrics.accountsReadyCount;
 
   const readinessLabel = state.day15ExamResult?.passed
     ? 'Certified Specialist'
@@ -1453,6 +1503,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         deleteManagedUser,
         allTraineeStates,
         refreshAllTraineeStates,
+        loadSingleTraineeForInspect,
         updateTraineePlatformStatus,
         updateTraineePlatformVerified,
         updateTraineePlatformLoginEmail,
