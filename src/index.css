@@ -1,0 +1,89 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --color-surface: #ffffff;
+  --color-brand-blue: #1e1c67;
+  --color-brand-blue-dark: #14124a;
+  --color-brand-blue-tint: #f6f6fb;
+  --color-brand-blue-soft: #eae9f6;
+  --color-brand-yellow: #efc61d;
+  --color-brand-yellow-soft: #fdf8df;
+  --color-border: #e1e0ee;
+  --color-text-ink: #191847;
+  --color-text-muted: #55547a;
+}
+
+@layer base {
+  html {
+    font-family: 'Plus Jakarta Sans', 'Noto Sans Ethiopic', Inter, system-ui, -apple-system, sans-serif;
+    background-color: var(--color-surface);
+    color: var(--color-text-ink);
+    font-size: 17px;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--color-surface);
+    color: var(--color-text-ink);
+    font-size: 17px;
+    line-height: 1.75;
+  }
+
+  h1 {
+    color: var(--color-brand-blue);
+    letter-spacing: -0.02em;
+    font-weight: 700;
+    font-size: clamp(2.125rem, 2.5vw, 2.375rem);
+    line-height: 1.25;
+  }
+
+  h2 {
+    color: var(--color-brand-blue);
+    letter-spacing: -0.015em;
+    font-weight: 700;
+    font-size: clamp(1.5rem, 1.8vw, 1.625rem);
+    line-height: 1.3;
+  }
+
+  h3 {
+    color: var(--color-brand-blue);
+    font-weight: 700;
+    font-size: 1.25rem;
+    line-height: 1.35;
+  }
+
+  h4 {
+    color: var(--color-brand-blue);
+    font-weight: 600;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--color-brand-blue-tint);
+}
+
+::-webkit-scrollbar-thumb {
+  background: #c8c6df;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-brand-blue);
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  .print-sheet {
+    box-shadow: none !important;
+    border-color: #1e1c67 !important;
+  }
+}
