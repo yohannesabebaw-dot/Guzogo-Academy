@@ -161,8 +161,12 @@ export interface PageQuizAttempt {
   round: number;
   lessonId?: string;
   pageId: string;
+  /** Optional provenance tag (e.g. 'trainer_recovered_10_of_10') */
+  source?: string;
   /** Compact attempt records stored in Supabase; questions resolved client-side from /src/data/questions/ */
   answers?: CompactAttemptAnswer[];
+  /** Optional compact question ID list */
+  questionIds?: string[];
   /** Legacy fallback for older full-object attempts already stored in Supabase */
   questions?: DrawnQuestionSnapshot[];
   selectedIndices: number[];
@@ -411,7 +415,8 @@ export interface LearnerState {
     attemptNumber?: number;
   } | null;
   rolePlayRubric: RolePlayRubricScore;
-  cohortRecords: TraineeRecord[];
+  /** Reference cohort sample rows kept optional in memory; omitted from trainee_progress DB writes */
+  cohortRecords?: TraineeRecord[];
   trainerUnlockedUpToModule: number;
   activeModuleId: string;
   activePageId: string;

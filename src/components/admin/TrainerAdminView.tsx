@@ -32,7 +32,7 @@ import {
 } from 'lucide-react';
 import { useLms } from '../../context/LmsContext';
 import { REAL_PLATFORMS } from '../../data/platforms';
-import { getUnseenQuestionCount } from '../../services/quizEngine';
+import { getUnseenQuestionCount, isTrainerRecoveredAttempt } from '../../services/quizEngine';
 import { computeTraineeProgressMetrics } from '../../services/progressMetrics';
 import {
   createDefaultLearnerState,
@@ -65,8 +65,12 @@ function formatSyncTime(iso?: string | null): string {
 
 function formatDateTime(iso?: string | null): string {
   if (!iso) return 'Never';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return 'Never';
+  let d = new Date(iso);
+  if (Number.isNaN(d.getTime()) && iso.includes(' EAT')) {
+    const normalized = iso.replace(' EAT', ':00+03:00').replace(' ', 'T');
+    d = new Date(normalized);
+  }
+  if (Number.isNaN(d.getTime())) return iso;
   try {
     const formatted = d.toLocaleString('en-US', {
       timeZone: 'Africa/Addis_Ababa',
@@ -124,6 +128,7 @@ export const TrainerAdminView: React.FC = () => {
     restoreTraineeSnapshot,
     applyTrainerManualRecovery,
     applyTrainerPositionSync,
+    hydrateTrainerRecoveredEntry,
     liveModules,
     liveQuestionBanks,
   } = useLms();
@@ -218,6 +223,7 @@ export const TrainerAdminView: React.FC = () => {
   );
   const [positionConfirmOpen, setPositionConfirmOpen] = useState(false);
   const [isApplyingPosition, setIsApplyingPosition] = useState(false);
+  const [hydratingLessonId, setHydratingLessonId] = useState<string | null>(null);
   const [recoveryFeedback, setRecoveryFeedback] = useState<{
     ok: boolean;
     message: string;
@@ -2171,13 +2177,32 @@ export const TrainerAdminView: React.FC = () => {
                         const prog = drawerTrainee.lessonProgress[item.id];
                         const bank = liveQuestionBanks[item.id] || [];
                         const unseen = getUnseenQuestionCount(bank, prog);
-                        const attempts = prog?.attempts || [];
+                        const attempts =
+                          prog?.attempts && prog.attempts.length > 0
+                            ? prog.attempts
+                            : drawerTrainee.quizAttempts?.[item.id]
+                            ? [drawerTrainee.quizAttempts[item.id]]
+                            : [];
+                        const hasUnhydratedRecovered = attempts.some(
+                          (att) =>
+                            isTrainerRecoveredAttempt(att) &&
+                            !(att.answers?.length) &&
+                            !(att.questions?.length)
+                        );
+                        const hasAnyRecovered = attempts.some((att) =>
+                          isTrainerRecoveredAttempt(att)
+                        );
 
                         return (
                           <React.Fragment key={item.id}>
                             <tr>
                               <td className="py-3 px-4 font-semibold text-brand-blue">
-                                {item.label}
+                                <div>{item.label}</div>
+                                {hasAnyRecovered && (
+                                  <span className="mt-1 inline-block px-2 py-0.5 rounded-full bg-brand-yellow-soft border border-brand-yellow text-[10px] font-bold text-brand-blue">
+                                    Recovered 10/10 by Trainer
+                                  </span>
+                                )}
                               </td>
                               <td className="py-3 px-4">
                                 {attempts.length === 0 ? (
@@ -2187,6 +2212,8 @@ export const TrainerAdminView: React.FC = () => {
                                     {attempts.map((att) => {
                                       const attKey = `${item.id}:${att.attemptNumber}`;
                                       const isExpanded = expandedAttemptKey === attKey;
+                                      const missedCountForAtt =
+                                        (att.missedQuestionIds || []).length;
                                       return (
                                         <button
                                           key={att.attemptNumber}
@@ -2199,12 +2226,12 @@ export const TrainerAdminView: React.FC = () => {
                                               ? 'bg-brand-yellow text-brand-blue'
                                               : 'bg-brand-blue text-white'
                                           }`}
-                                          title="Click to inspect missed questions"
+                                          title="Click to inspect attempt details"
                                         >
                                           #{att.attemptNumber}: {att.scoreCount}/
                                           {att.totalCount || 10}
-                                          {att.missedQuestionIds.length > 0
-                                            ? ` (${att.missedQuestionIds.length} missed)`
+                                          {missedCountForAtt > 0
+                                            ? ` (${missedCountForAtt} missed)`
                                             : ''}
                                         </button>
                                       );
@@ -2216,21 +2243,54 @@ export const TrainerAdminView: React.FC = () => {
                                 {unseen}/{bank.length}
                               </td>
                               <td className="py-3 px-4">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    resetTraineeLessonBank(drawerUser.email, item.id)
-                                  }
-                                  className="px-2.5 py-1 rounded-lg border border-brand-border text-xs font-bold text-brand-blue hover:bg-brand-blue-tint"
-                                >
-                                  Reset Lesson Bank
-                                </button>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {hasUnhydratedRecovered && (
+                                    <button
+                                      type="button"
+                                      disabled={hydratingLessonId === item.id}
+                                      onClick={async () => {
+                                        setHydratingLessonId(item.id);
+                                        const res = await hydrateTrainerRecoveredEntry(
+                                          drawerUser.email,
+                                          item.id
+                                        );
+                                        setHydratingLessonId(null);
+                                        setRecoveryFeedback({
+                                          ok: res.ok,
+                                          message:
+                                            res.message ||
+                                            (res.ok
+                                              ? `Hydrated 10 bank questions for ${item.id}.`
+                                              : 'Hydration failed.'),
+                                        });
+                                      }}
+                                      className="px-2.5 py-1 rounded-lg bg-brand-yellow text-brand-blue text-xs font-bold hover:brightness-95 disabled:opacity-60"
+                                    >
+                                      {hydratingLessonId === item.id
+                                        ? 'Hydrating...'
+                                        : 'Hydrate 10 Questions'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      resetTraineeLessonBank(drawerUser.email, item.id)
+                                    }
+                                    className="px-2.5 py-1 rounded-lg border border-brand-border text-xs font-bold text-brand-blue hover:bg-brand-blue-tint"
+                                  >
+                                    Reset Lesson Bank
+                                  </button>
+                                </div>
                               </td>
                             </tr>
                             {attempts.map((att) => {
                               const attKey = `${item.id}:${att.attemptNumber}`;
                               if (expandedAttemptKey !== attKey) return null;
-                              const missedDetails = att.missedQuestionIds.map((qid) => {
+                              const isRec = isTrainerRecoveredAttempt(att);
+                              const hasStoredQuestions =
+                                (att.answers?.length || 0) > 0 ||
+                                (att.questions?.length || 0) > 0;
+                              const missedDetails = (att.missedQuestionIds || []).map((qid) => {
                                 const qObj = bank.find((q) => q.id === qid);
                                 return {
                                   id: qid,
@@ -2240,11 +2300,24 @@ export const TrainerAdminView: React.FC = () => {
                               return (
                                 <tr key={attKey} className="bg-brand-blue-tint/40">
                                   <td colSpan={4} className="px-4 py-3 text-xs space-y-1.5">
-                                    <div className="font-bold text-brand-blue">
-                                      Attempt #{att.attemptNumber} ({att.pct}%) ·{' '}
-                                      {formatDateTime(att.attemptedAt)}
+                                    <div className="font-bold text-brand-blue flex flex-wrap items-center gap-2">
+                                      <span>
+                                        Attempt #{att.attemptNumber} ({att.pct}%) ·{' '}
+                                        {formatDateTime(att.submittedAt || att.attemptedAt)}
+                                      </span>
+                                      {isRec && (
+                                        <span className="px-2 py-0.5 rounded-full bg-brand-yellow-soft border border-brand-yellow text-[10px] font-bold text-brand-blue">
+                                          Recovered 10/10 by Trainer
+                                        </span>
+                                      )}
                                     </div>
-                                    {missedDetails.length === 0 ? (
+                                    {isRec && !hasStoredQuestions ? (
+                                      <div className="text-brand-muted">
+                                        Recovered 10/10 entry with empty questions/answers. Click{' '}
+                                        <strong className="text-brand-blue">Hydrate 10 Questions</strong>{' '}
+                                        to populate 10 real questions from /src/data/questions/.
+                                      </div>
+                                    ) : missedDetails.length === 0 ? (
                                       <div className="text-brand-blue font-semibold">
                                         100% score — zero missed questions.
                                       </div>

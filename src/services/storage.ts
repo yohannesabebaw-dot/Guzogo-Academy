@@ -1,7 +1,6 @@
 import { MEDIA_ASSETS } from '../data/media';
 import { COURSE_MODULES } from '../data/modules';
 import { REAL_PLATFORMS } from '../data/platforms';
-import { INITIAL_COHORT_RECORDS } from '../data/referenceLibrary';
 import { SEEDED_USERS } from '../data/usersSeed';
 import { VIDEO_RESOURCES } from '../data/videos';
 import {
@@ -136,11 +135,21 @@ function withTimeout<T>(
   });
 }
 
+function parseTimestampMs(val?: string | null): number {
+  if (!val) return 0;
+  let d = new Date(val);
+  if (Number.isNaN(d.getTime()) && val.includes(' EAT')) {
+    const normalized = val.replace(' EAT', ':00+03:00').replace(' ', 'T');
+    d = new Date(normalized);
+  }
+  return Number.isNaN(d.getTime()) ? 0 : d.getTime();
+}
+
 function compactAttempt(attempt: PageQuizAttempt): PageQuizAttempt {
   const answers =
     Array.isArray(attempt.answers) && attempt.answers.length > 0
       ? attempt.answers
-      : Array.isArray(attempt.questions)
+      : Array.isArray(attempt.questions) && attempt.questions.length > 0
       ? attempt.questions.map((q, idx) => {
           const chosenIdx = attempt.selectedIndices?.[idx] ?? -1;
           return {
@@ -150,7 +159,14 @@ function compactAttempt(attempt: PageQuizAttempt): PageQuizAttempt {
             isCorrect: chosenIdx === q.shuffledCorrectIndex,
           };
         })
-      : [];
+      : undefined;
+
+  const questionIds =
+    Array.isArray(attempt.questionIds) && attempt.questionIds.length > 0
+      ? attempt.questionIds
+      : answers
+      ? answers.map((a) => a.questionId)
+      : undefined;
 
   return {
     attemptId: attempt.attemptId || `${attempt.pageId}-a${attempt.attemptNumber}`,
@@ -158,8 +174,11 @@ function compactAttempt(attempt: PageQuizAttempt): PageQuizAttempt {
     round: attempt.round,
     lessonId: attempt.lessonId || attempt.pageId,
     pageId: attempt.pageId,
-    answers,
-    selectedIndices: attempt.selectedIndices || answers.map((a) => a.selectedOptionIndex),
+    ...(attempt.source ? { source: attempt.source } : {}),
+    ...(answers ? { answers } : {}),
+    ...(questionIds ? { questionIds } : {}),
+    selectedIndices:
+      attempt.selectedIndices || (answers ? answers.map((a) => a.selectedOptionIndex) : []),
     scoreCount: attempt.scoreCount,
     totalCount: attempt.totalCount,
     pct: attempt.pct,
@@ -171,21 +190,37 @@ function compactAttempt(attempt: PageQuizAttempt): PageQuizAttempt {
   };
 }
 
-function compactLearnerStateForRemote(state: LearnerState): LearnerState {
+function compactLearnerStateForRemote(
+  state: LearnerState,
+  modules: CourseModule[] = COURSE_MODULES
+): LearnerState {
   const cloned = cloneValue(state);
+  const completedSet = new Set(cloned.completedPageIds || []);
   const compactLessonProgress: Record<string, LessonProgress> = {};
 
   Object.entries(cloned.lessonProgress || {}).forEach(([lessonId, lp]) => {
+    const compactedAttempts = (lp.attempts || []).map(compactAttempt);
+    const hasPassed =
+      Boolean(lp.passed) ||
+      compactedAttempts.some((a) => a.passed) ||
+      completedSet.has(lessonId);
+
     compactLessonProgress[lessonId] = {
       ...lp,
-      attempts: (lp.attempts || []).map(compactAttempt),
-      activeDraw: lp.activeDraw ? cloneValue(lp.activeDraw) : null,
+      passed: hasPassed,
+      attempts: compactedAttempts,
+      // Explicitly clear activeDraw on pass so passed lessons never keep stale activeDraw payloads
+      activeDraw: hasPassed ? null : lp.activeDraw ? cloneValue(lp.activeDraw) : null,
     };
   });
 
+  // Avoid duplicating attempts in both `quizAttempts` and `lessonProgress`:
+  // only keep `quizAttempts[k]` if `lessonProgress[k].attempts` has no records for `k`
   const compactQuizAttempts: Record<string, PageQuizAttempt> = {};
   Object.entries(cloned.quizAttempts || {}).forEach(([k, att]) => {
-    compactQuizAttempts[k] = compactAttempt(att);
+    if ((compactLessonProgress[k]?.attempts?.length || 0) === 0) {
+      compactQuizAttempts[k] = compactAttempt(att);
+    }
   });
 
   // Automatically clear trainerPositionSync markers for any page that now has real quiz attempts
@@ -197,14 +232,25 @@ function compactLearnerStateForRemote(state: LearnerState): LearnerState {
     )
   );
 
-  return {
-    ...cloned,
+  // Strip cohortRecords completely from individual trainee progress_json rows
+  const { cohortRecords: _omittedCohortRecords, ...withoutCohortRecords } = cloned;
+  const compacted: LearnerState = {
+    ...withoutCohortRecords,
     lessonProgress: compactLessonProgress,
     quizAttempts: compactQuizAttempts,
     trainerPositionSyncPageIds: cleanedPositionSyncIds,
-    // Omit static cohortRecords array from trainee progress_json rows to keep payload compact
-    cohortRecords: [],
   };
+
+  // Always keep activeModuleId, activePageId & trainerUnlockedUpToModule synced to union of completedPageIds
+  const metrics = computeTraineeProgressMetrics(compacted, modules);
+  compacted.activeModuleId = metrics.currentModuleId;
+  compacted.activePageId = metrics.currentPageId;
+  compacted.trainerUnlockedUpToModule = Math.max(
+    compacted.trainerUnlockedUpToModule || 1,
+    metrics.highestUnlockedModule
+  );
+
+  return compacted;
 }
 
 function getLegacyUserKey(email: string): string {
@@ -321,26 +367,34 @@ function mergeLessonProgressMaps(
     if (!r || !l) return;
 
     const attemptMap = new Map<string, PageQuizAttempt>();
+    const attemptDensity = (a: PageQuizAttempt) =>
+      (a.answers?.length || 0) + (a.questions?.length || 0) + (a.selectedIndices?.length || 0);
     [...(r.attempts || []), ...(l.attempts || [])].forEach((att) => {
       const key =
         att.attemptId || `${att.pageId || lessonId}::${att.attemptNumber}::${att.attemptedAt}`;
-      if (!attemptMap.has(key)) attemptMap.set(key, compactAttempt(cloneValue(att)));
+      const compacted = compactAttempt(cloneValue(att));
+      const existing = attemptMap.get(key);
+      if (!existing || attemptDensity(compacted) > attemptDensity(existing)) {
+        attemptMap.set(key, compacted);
+      }
     });
     const combinedAttempts = Array.from(attemptMap.values()).sort((a, b) => {
       if (a.attemptNumber !== b.attemptNumber) return a.attemptNumber - b.attemptNumber;
-      return new Date(a.attemptedAt).getTime() - new Date(b.attemptedAt).getTime();
+      return parseTimestampMs(a.submittedAt || a.attemptedAt) - parseTimestampMs(b.submittedAt || b.attemptedAt);
     });
 
     const usedQuestionIds = Array.from(
       new Set([...(r.usedQuestionIds || []), ...(l.usedQuestionIds || [])])
     );
+    const mergedPassed = Boolean(r.passed || l.passed || combinedAttempts.some((a) => a.passed));
 
-    const activeDraw =
-      (l.attempts?.length || 0) > (r.attempts?.length || 0)
-        ? l.activeDraw ?? r.activeDraw ?? null
-        : (l.activeDraw?.attemptNumber || 0) >= (r.activeDraw?.attemptNumber || 0)
-        ? l.activeDraw ?? r.activeDraw ?? null
-        : r.activeDraw ?? l.activeDraw ?? null;
+    const activeDraw = mergedPassed
+      ? null
+      : (l.attempts?.length || 0) > (r.attempts?.length || 0)
+      ? l.activeDraw ?? r.activeDraw ?? null
+      : (l.activeDraw?.attemptNumber || 0) >= (r.activeDraw?.attemptNumber || 0)
+      ? l.activeDraw ?? r.activeDraw ?? null
+      : r.activeDraw ?? l.activeDraw ?? null;
 
     merged[lessonId] = {
       lessonId,
@@ -348,7 +402,7 @@ function mergeLessonProgressMaps(
       currentRound: Math.max(r.currentRound || 1, l.currentRound || 1),
       attempts: combinedAttempts,
       bestScorePct: Math.max(r.bestScorePct || 0, l.bestScorePct || 0),
-      passed: Boolean(r.passed || l.passed),
+      passed: mergedPassed,
       activeDraw: activeDraw ? cloneValue(activeDraw) : null,
     };
   });
@@ -529,10 +583,14 @@ function mergeFurtherAheadLearnerState(
     activePageId: remoteState.activePageId || 'm1-p1',
   };
 
-  // Recalculate sequential currentModule / currentPage strictly from merged passedPages
+  // Recalculate sequential currentModule / currentPage & trainerUnlockedUpToModule strictly from merged passedPages
   const computed = computeTraineeProgressMetrics(mergedCandidate, modules);
   mergedCandidate.activeModuleId = computed.currentModuleId;
   mergedCandidate.activePageId = computed.currentPageId;
+  mergedCandidate.trainerUnlockedUpToModule = Math.max(
+    mergedCandidate.trainerUnlockedUpToModule || 1,
+    computed.highestUnlockedModule
+  );
   mergedCandidate.lastActiveAt = hasGenuineTraineeActivity(mergedCandidate)
     ? lastActiveTimes[0] || new Date().toISOString()
     : undefined;
@@ -582,6 +640,9 @@ function isMergedAheadOfRemote(
     const rUsed = new Set(rProg.usedQuestionIds || []);
     if ((mProg.usedQuestionIds || []).some((id) => !rUsed.has(id))) return true;
     if (mProg.passed && !rProg.passed) return true;
+    const mAnsTotal = mProg.attempts.reduce((s, a) => s + (a.answers?.length || 0), 0);
+    const rAnsTotal = rProg.attempts.reduce((s, a) => s + (a.answers?.length || 0), 0);
+    if (mAnsTotal > rAnsTotal) return true;
   }
   return false;
 }
@@ -626,10 +687,6 @@ function rowToLearnerState(
     lessonProgress: parsed.lessonProgress ? cloneValue(parsed.lessonProgress) : {},
     quizAttempts: parsed.quizAttempts ? cloneValue(parsed.quizAttempts) : {},
     quizScores: parsed.quizScores ? cloneValue(parsed.quizScores) : {},
-    cohortRecords:
-      Array.isArray(parsed.cohortRecords) && parsed.cohortRecords.length > 0
-        ? cloneValue(parsed.cohortRecords)
-        : base.cohortRecords,
     platformAccounts: {
       ...base.platformAccounts,
       ...(parsed.platformAccounts ? cloneValue(parsed.platformAccounts) : {}),
@@ -692,6 +749,10 @@ function mergeRowsListIntoState(
   const metrics = computeTraineeProgressMetrics(acc, modules);
   acc.activeModuleId = metrics.currentModuleId;
   acc.activePageId = metrics.currentPageId;
+  acc.trainerUnlockedUpToModule = Math.max(
+    acc.trainerUnlockedUpToModule || 1,
+    metrics.highestUnlockedModule
+  );
   acc.remoteSynced = true;
 
   return {
@@ -800,6 +861,10 @@ async function upsertAndVerifyTraineeProgressRow(
   const metrics = computeTraineeProgressMetrics(verifiedState, modules);
   verifiedState.activeModuleId = metrics.currentModuleId;
   verifiedState.activePageId = metrics.currentPageId;
+  verifiedState.trainerUnlockedUpToModule = Math.max(
+    verifiedState.trainerUnlockedUpToModule || 1,
+    metrics.highestUnlockedModule
+  );
   verifiedState.remoteSynced = true;
 
   return { ok: true, verifiedState };
@@ -1034,7 +1099,6 @@ export function createDefaultLearnerState(
       evaluatedBy: 'Senior CX Lead (Addis HQ)',
       evaluatedAt: '2026-12-27',
     },
-    cohortRecords: cloneValue(INITIAL_COHORT_RECORDS),
     trainerUnlockedUpToModule: 1,
     activeModuleId: 'm1',
     activePageId: 'm1-p1',
@@ -2059,12 +2123,17 @@ export const storageService = {
     if (!sb) {
       const active = hasGenuineTraineeActivity(state);
       const activeTimestamp = active ? new Date().toISOString() : undefined;
-      const computed = computeTraineeProgressMetrics(state, modules);
+      const compacted = compactLearnerStateForRemote(state, modules);
+      const computed = computeTraineeProgressMetrics(compacted, modules);
       const localPayload: LearnerState = {
-        ...compactLearnerStateForRemote(state),
+        ...compacted,
         userEmail: normalizedEmail,
         activeModuleId: computed.currentModuleId,
         activePageId: computed.currentPageId,
+        trainerUnlockedUpToModule: Math.max(
+          compacted.trainerUnlockedUpToModule || 1,
+          computed.highestUnlockedModule
+        ),
         lastActiveAt: activeTimestamp,
         lastMutationReason: options?.reason || state.lastMutationReason,
         remoteSynced: false,
@@ -2528,8 +2597,59 @@ export const storageService = {
     const computed = computeTraineeProgressMetrics(state, modules);
     state.activeModuleId = computed.currentModuleId;
     state.activePageId = computed.currentPageId;
+    state.trainerUnlockedUpToModule = Math.max(
+      state.trainerUnlockedUpToModule || 1,
+      computed.highestUnlockedModule
+    );
     state.remoteSynced = true;
     return { email, state };
+  },
+
+  mergeTraineeStates(
+    emailInput: string,
+    remoteState: LearnerState,
+    localState: LearnerState,
+    modules: CourseModule[] = COURSE_MODULES
+  ): LearnerState {
+    const email = normalizeEmail(emailInput);
+    const dirMeta = this.findUserByEmail(email);
+    return mergeFurtherAheadLearnerState(email, dirMeta, remoteState, localState, modules);
+  },
+
+  /**
+   * Subscribes the currently signed-in Trainee directly to their own row in `trainee_progress`
+   * (`user_email=eq.<email>`) so progress written on another device or recovered by a Trainer
+   * propagates live without reload reverts.
+   */
+  subscribeToTraineeProgressRealtime(
+    emailInput: string,
+    onRemoteRow: (rawRow: unknown) => void
+  ): () => void {
+    const email = normalizeEmail(emailInput);
+    const sb = getSupabaseClient();
+    if (!sb || !email || email === 'trainer-preview@guzogo.com') return () => {};
+
+    const channel = sb
+      .channel(`guzogo_trainee_live_${email}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'trainee_progress',
+          filter: `user_email=eq.${email}`,
+        },
+        (payload) => {
+          if (payload.new && typeof payload.new === 'object') {
+            onRemoteRow(payload.new);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void sb.removeChannel(channel);
+    };
   },
 
   parseRealtimeUserRow(rawRow: unknown): ManagedUser | null {

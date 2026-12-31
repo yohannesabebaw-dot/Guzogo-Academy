@@ -10,7 +10,11 @@ import {
   Video,
 } from 'lucide-react';
 import { useLms } from '../../context/LmsContext';
-import { getUnseenQuestionCount, resolveAttemptQuestions } from '../../services/quizEngine';
+import {
+  getUnseenQuestionCount,
+  isTrainerRecoveredAttempt,
+  resolveAttemptQuestions,
+} from '../../services/quizEngine';
 import {
   CourseBridgeBanner,
   MilestoneCelebrationArt,
@@ -92,7 +96,8 @@ export const ResultsReviewPage: React.FC = () => {
   }
 
   const questions = resolveAttemptQuestions(attempt, bank);
-  const missedCount = attempt.totalCount - attempt.scoreCount;
+  const isRecoveredEntry = isTrainerRecoveredAttempt(attempt);
+  const missedCount = Math.max(0, (attempt.totalCount || 10) - (attempt.scoreCount || 0));
   const signOffReq = page.quiz.requireTrainerPlatformSignOff;
   const signOffPending =
     isStrictLockedView && signOffReq && !state.platformAccounts[signOffReq].trainerVerified;
@@ -101,7 +106,9 @@ export const ResultsReviewPage: React.FC = () => {
     return questions
       .map((q, idx) => {
         const chosenIndex =
-          attempt.answers?.[idx]?.selectedOptionIndex ?? attempt.selectedIndices[idx];
+          attempt.answers?.[idx]?.selectedOptionIndex ??
+          attempt.selectedIndices?.[idx] ??
+          -1;
         return {
           q,
           idx,
@@ -177,6 +184,11 @@ export const ResultsReviewPage: React.FC = () => {
               >
                 Attempt #{attempt.attemptNumber} · Round {attempt.round}
               </span>
+              {isRecoveredEntry && (
+                <span className="px-3 py-1 rounded-full text-xs font-bold bg-white/15 text-brand-yellow border border-brand-yellow/40">
+                  Recovered 10/10 by Trainer
+                </span>
+              )}
             </div>
             <h1 className={`pt-1 ${attempt.passed ? 'text-white' : 'text-brand-blue'}`}>
               Knowledge Check Results: {attempt.scoreCount} / {attempt.totalCount} ({attempt.pct}%)
@@ -218,7 +230,7 @@ export const ResultsReviewPage: React.FC = () => {
         className="inline-flex flex-wrap p-1.5 rounded-2xl bg-brand-blue-tint border border-brand-border gap-1"
       >
         {[
-          { id: 'all', label: `All 10 Questions (${questions.length})` },
+          { id: 'all', label: `All Questions (${questions.length})` },
           { id: 'correct', label: `Correct (${attempt.scoreCount})` },
           { id: 'missed', label: `Missed (${missedCount})` },
         ].map((tab) => {
@@ -244,7 +256,23 @@ export const ResultsReviewPage: React.FC = () => {
 
       {/* Question-by-Question Review Cards */}
       <div className="space-y-5">
-        {filteredQuestions.map(({ q, idx, chosenIndex, isCorrect }) => (
+        {questions.length === 0 ? (
+          <div className="rounded-2xl border border-brand-border bg-brand-blue-tint/50 p-6 sm:p-8 space-y-2">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-brand-yellow text-brand-blue text-xs font-bold">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Recovered 10/10 by Trainer</span>
+            </div>
+            <p className="text-[16px] text-brand-blue font-semibold pt-1">
+              This 10/10 passing score was restored by a Trainer from your prior session.
+            </p>
+            <p className="text-sm text-brand-muted leading-relaxed">
+              Your completion for Module {mod.number} · Page {page.pageNumber} is recorded and
+              verified. You can continue straight to the next lesson below or retake anytime for
+              fresh practice questions.
+            </p>
+          </div>
+        ) : (
+          filteredQuestions.map(({ q, idx, chosenIndex, isCorrect }) => (
           <article
             key={q.questionId}
             className={`rounded-2xl border p-6 sm:p-7 bg-white shadow-card space-y-4 ${
@@ -321,7 +349,8 @@ export const ResultsReviewPage: React.FC = () => {
               {q.explanation}
             </div>
           </article>
-        ))}
+        ))
+        )}
       </div>
 
       {/* Trainer Platform Sign-Off Reminder */}

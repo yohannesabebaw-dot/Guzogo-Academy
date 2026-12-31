@@ -18,6 +18,8 @@ import {
 } from '../services/cmsHelpers';
 import {
   gradeLessonAttempt,
+  hydrateTrainerRecoveredAttempt,
+  isTrainerRecoveredAttempt,
   prepareNextAttemptDraw,
 } from '../services/quizEngine';
 import {
@@ -189,6 +191,10 @@ interface LmsContextValue {
     targetCompletedPageIds: string[],
     reason: string
   ) => Promise<{ ok: true; state: LearnerState } | { ok: false; message: string }>;
+  hydrateTrainerRecoveredEntry: (
+    email: string,
+    lessonId: string
+  ) => Promise<{ ok: boolean; message?: string }>;
 
   privateVideoUrls: Record<string, string>;
   setPrivateVideoUrl: (videoId: string, url: string) => void;
@@ -719,6 +725,54 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [session?.role]);
 
+  // Trainee Realtime subscription (`user_email=eq.<email>`) so multi-device or Trainer updates sync live
+  useEffect(() => {
+    if (session?.role !== 'trainee' || !isHydrated) return;
+    const cleanEmail = normalizeEmail(session.email);
+    const opEpoch = activeAuthEpochRef.current;
+
+    const unsubscribe = storageService.subscribeToTraineeProgressRealtime(
+      cleanEmail,
+      (rawRow) => {
+        if (opEpoch !== activeAuthEpochRef.current) return;
+        const parsed = storageService.parseRealtimeProgressRow(
+          rawRow,
+          usersRef.current,
+          liveModulesRef.current
+        );
+        if (!parsed || parsed.email !== cleanEmail) return;
+
+        const isExplicitReset =
+          parsed.state.lastMutationReason === 'Explicit Trainer Reset to Module 1' &&
+          parsed.state.completedPageIds.length === 0;
+
+        if (isExplicitReset) {
+          storageService.saveUserState(cleanEmail, parsed.state);
+          commitStateLocally(() => parsed.state);
+          return;
+        }
+
+        const merged = storageService.mergeTraineeStates(
+          cleanEmail,
+          parsed.state,
+          latestStateRef.current,
+          liveModulesRef.current
+        );
+        storageService.saveUserState(cleanEmail, merged);
+        commitStateLocally((prev) => ({
+          ...merged,
+          // Keep current viewing page while staying unlocked, unless active page was behind synced progress
+          activeModuleId: prev.activeModuleId || merged.activeModuleId,
+          activePageId: prev.activePageId || merged.activePageId,
+        }));
+      }
+    );
+
+    return () => {
+      unsubscribe();
+    };
+  }, [session?.role, session?.email, isHydrated, commitStateLocally]);
+
   useEffect(() => {
     if (hydratedAdminRef.current) {
       void storageService.saveAdminStateRemote(adminState);
@@ -1199,6 +1253,16 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
 
       const existing = prev.lessonProgress[pageId];
+      // Do not generate a fresh activeDraw on an already-passed page (Retake creates one explicitly)
+      if (existing?.passed || prev.completedPageIds.includes(pageId)) {
+        return {
+          ...prev,
+          confirmedCompletionPages: confirmed,
+          lessonProgress: existing
+            ? { ...prev.lessonProgress, [pageId]: { ...existing, activeDraw: null } }
+            : prev.lessonProgress,
+        };
+      }
       const expectedSize = Math.min(10, bank.length);
       const bankIds = new Set(bank.map((q) => q.id));
       if (
@@ -1254,14 +1318,21 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           ? [...prev.completedPageIds, pageId]
           : prev.completedPageIds;
 
-      return {
+      // Avoid duplicating attempts inside both quizAttempts and lessonProgress
+      const nextQuizAttempts = { ...(prev.quizAttempts || {}) };
+      delete nextQuizAttempts[pageId];
+
+      const draftNext: LearnerState = {
         ...prev,
         completedPageIds: nextCompleted,
         lessonProgress: {
           ...prev.lessonProgress,
-          [pageId]: updatedProgress,
+          [pageId]: {
+            ...updatedProgress,
+            activeDraw: null,
+          },
         },
-        quizAttempts: { ...prev.quizAttempts, [pageId]: attempt },
+        quizAttempts: nextQuizAttempts,
         quizScores: {
           ...prev.quizScores,
           [pageId]: {
@@ -1274,6 +1345,12 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activeModuleId: moduleId,
         activePageId: pageId,
       };
+      const nextMetrics = computeTraineeProgressMetrics(draftNext, liveModules);
+      draftNext.trainerUnlockedUpToModule = Math.max(
+        prev.trainerUnlockedUpToModule || 1,
+        nextMetrics.highestUnlockedModule
+      );
+      return draftNext;
     });
 
     const saveRes = await persistTraineeStateDetailed(next, `submit-quiz:${pageId}`);
@@ -1359,12 +1436,21 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const mod = liveModules.find((m) => m.id === moduleId);
     if (!mod) return false;
 
-    const next = commitStateLocally((prev) => ({
-      ...prev,
-      completedPageIds: prev.completedPageIds.includes(pageId)
+    const next = commitStateLocally((prev) => {
+      const nextCompleted = prev.completedPageIds.includes(pageId)
         ? prev.completedPageIds
-        : [...prev.completedPageIds, pageId],
-    }));
+        : [...prev.completedPageIds, pageId];
+      const draft: LearnerState = {
+        ...prev,
+        completedPageIds: nextCompleted,
+      };
+      const m = computeTraineeProgressMetrics(draft, liveModules);
+      draft.trainerUnlockedUpToModule = Math.max(
+        prev.trainerUnlockedUpToModule || 1,
+        m.highestUnlockedModule
+      );
+      return draft;
+    });
 
     const saveRes = await persistTraineeStateDetailed(next, `complete-page:${pageId}`);
     if (!saveRes.ok && !saveRes.queuedOffline) {
@@ -1803,6 +1889,91 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return res;
   };
 
+  const hydrateTrainerRecoveredEntry = async (
+    emailInput: string,
+    lessonId: string
+  ): Promise<{ ok: boolean; message?: string }> => {
+    const clean = normalizeEmail(emailInput);
+    const bank = liveQuestionBanks[lessonId] || [];
+    if (bank.length === 0) {
+      return { ok: false, message: `No question bank found for ${lessonId}.` };
+    }
+
+    const current = allTraineeStates[clean] || storageService.loadUserState(clean);
+    const existingProg = current.lessonProgress[lessonId];
+    const existingUsed = [...(existingProg?.usedQuestionIds || [])];
+    const sourceAttempts =
+      existingProg?.attempts && existingProg.attempts.length > 0
+        ? existingProg.attempts
+        : current.quizAttempts?.[lessonId]
+        ? [current.quizAttempts[lessonId]]
+        : [];
+
+    if (sourceAttempts.length === 0) {
+      return { ok: false, message: `No attempts found for ${lessonId}.` };
+    }
+
+    let changed = false;
+    const addedIds: string[] = [];
+    const hydratedAttempts = sourceAttempts.map((att) => {
+      const needsHydration =
+        isTrainerRecoveredAttempt(att) &&
+        !(att.answers?.length) &&
+        !(att.questions?.length);
+      if (!needsHydration) return att;
+      changed = true;
+      const { hydratedAttempt, addedQuestionIds } = hydrateTrainerRecoveredAttempt(
+        att,
+        bank,
+        [...existingUsed, ...addedIds]
+      );
+      addedIds.push(...addedQuestionIds);
+      return hydratedAttempt;
+    });
+
+    if (!changed) {
+      return { ok: true, message: 'Entry already has question details.' };
+    }
+
+    const nextQuizAttempts = { ...(current.quizAttempts || {}) };
+    delete nextQuizAttempts[lessonId];
+
+    const updatedState: LearnerState = {
+      ...deepClone(current),
+      userEmail: clean,
+      lessonProgress: {
+        ...current.lessonProgress,
+        [lessonId]: {
+          lessonId,
+          usedQuestionIds: Array.from(new Set([...existingUsed, ...addedIds])),
+          currentRound: existingProg?.currentRound || 1,
+          activeDraw: null,
+          attempts: hydratedAttempts,
+          passed: true,
+          bestScorePct: Math.max(existingProg?.bestScorePct || 100, 100),
+        },
+      },
+      quizAttempts: nextQuizAttempts,
+      lastMutationReason: `Trainer hydrated recovered 10/10 bank questions for ${lessonId}`,
+    };
+
+    const saveRes = await storageService.saveUserStateRemote(clean, updatedState, {
+      reason: `hydrate-recovered:${lessonId}`,
+      modules: liveModules,
+      queueOfflineOnFailure: false,
+    });
+    if (!saveRes.ok || !saveRes.state) {
+      return { ok: false, message: saveRes.error || 'Failed to save hydrated questions.' };
+    }
+    setCohortSyncError(null);
+    setLastSyncedAt(new Date().toISOString());
+    setAllTraineeStates((prev) => ({ ...prev, [clean]: saveRes.state! }));
+    return {
+      ok: true,
+      message: `Hydrated 10 questions for ${lessonId} from /src/data/questions/.`,
+    };
+  };
+
   // Learner Metrics (computed strictly via shared computeTraineeProgressMetrics)
   const learnerMetrics = useMemo(
     () => computeTraineeProgressMetrics(state, liveModules),
@@ -1954,6 +2125,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         restoreTraineeSnapshot,
         applyTrainerManualRecovery,
         applyTrainerPositionSync,
+        hydrateTrainerRecoveredEntry,
         privateVideoUrls: adminState.privateVideoUrls,
         setPrivateVideoUrl: (videoId, url) =>
           setAdminState((prev) => ({

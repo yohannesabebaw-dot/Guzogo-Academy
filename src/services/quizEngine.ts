@@ -8,6 +8,43 @@ import {
 
 const DRAW_SIZE = 10;
 
+export function formatEatDateTime(dateInput: Date | string = new Date()): string {
+  const date = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  if (Number.isNaN(date.getTime())) {
+    return typeof dateInput === 'string' ? dateInput : '';
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Africa/Addis_Ababa',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).formatToParts(date);
+    const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+    const hourRaw = get('hour');
+    const hour = hourRaw === '24' ? '00' : hourRaw;
+    return `${get('year')}-${get('month')}-${get('day')} ${hour}:${get('minute')} EAT`;
+  } catch {
+    const eatMs = date.getTime() + 3 * 60 * 60 * 1000;
+    const d = new Date(eatMs);
+    return `${d.toISOString().slice(0, 16).replace('T', ' ')} EAT`;
+  }
+}
+
+export function isTrainerRecoveredAttempt(attempt?: PageQuizAttempt | null): boolean {
+  if (!attempt) return false;
+  return (
+    attempt.source === 'trainer_recovered_10_of_10' ||
+    ((attempt.answers?.length || 0) === 0 &&
+      (attempt.questions?.length || 0) === 0 &&
+      (attempt.selectedIndices?.length || 0) === 0 &&
+      Boolean(attempt.passed))
+  );
+}
+
 function shuffleArray<T>(items: T[]): T[] {
   const arr = [...items];
   for (let i = arr.length - 1; i > 0; i--) {
@@ -69,7 +106,8 @@ export function getUnseenQuestionCount(
 
 /**
  * Resolves question text, shuffled options, and explanations client-side from `/src/data/questions/`
- * for compact attempt records while keeping full backward compatibility with legacy stored objects.
+ * for compact attempt records while keeping full backward compatibility with legacy stored objects
+ * and safely returning `[]` for trainer-recovered entries that have empty questions/answers.
  */
 export function resolveAttemptQuestions(
   attempt: PageQuizAttempt,
@@ -80,46 +118,124 @@ export function resolveAttemptQuestions(
   }
 
   const byId = new Map(bank.map((q) => [q.id, q]));
-  return (attempt.answers || []).map((ans) => {
-    const q = byId.get(ans.questionId);
-    const order: [number, number, number, number] =
-      ans.optionOrder && ans.optionOrder.length === 4 ? ans.optionOrder : [0, 1, 2, 3];
 
-    if (!q) {
+  if (Array.isArray(attempt.answers) && attempt.answers.length > 0) {
+    return attempt.answers.map((ans) => {
+      const q = byId.get(ans.questionId);
+      const order: [number, number, number, number] =
+        ans.optionOrder && ans.optionOrder.length === 4 ? ans.optionOrder : [0, 1, 2, 3];
+
+      if (!q) {
+        return {
+          questionId: ans.questionId,
+          stem: `Question ${ans.questionId}`,
+          shuffledOptions: ['Option A', 'Option B', 'Option C', 'Option D'],
+          shuffledCorrectIndex: ans.isCorrect ? ans.selectedOptionIndex : 0,
+          optionOrder: order,
+          source: 'reading',
+          difficulty: 'comprehension',
+          explanation: 'Question details resolved from the lesson bank.',
+          category: 'general',
+        };
+      }
+
+      const shuffledOptions: [string, string, string, string] = [
+        q.options[order[0]] ?? q.options[0],
+        q.options[order[1]] ?? q.options[1],
+        q.options[order[2]] ?? q.options[2],
+        q.options[order[3]] ?? q.options[3],
+      ];
+      const shuffledCorrectIndex = Math.max(0, order.indexOf(q.correctIndex));
+
       return {
-        questionId: ans.questionId,
-        stem: `Question ${ans.questionId}`,
-        shuffledOptions: ['Option A', 'Option B', 'Option C', 'Option D'],
-        shuffledCorrectIndex: ans.isCorrect ? ans.selectedOptionIndex : 0,
+        questionId: q.id,
+        stem: q.stem,
+        shuffledOptions,
+        shuffledCorrectIndex,
         optionOrder: order,
-        source: 'reading',
-        difficulty: 'comprehension',
-        explanation: 'Question details resolved from the lesson bank.',
-        category: 'general',
+        source: q.source,
+        timestamp: q.timestamp,
+        difficulty: q.difficulty,
+        explanation: q.explanation,
+        category: q.category || 'general',
       };
-    }
+    });
+  }
 
-    const shuffledOptions: [string, string, string, string] = [
-      q.options[order[0]] ?? q.options[0],
-      q.options[order[1]] ?? q.options[1],
-      q.options[order[2]] ?? q.options[2],
-      q.options[order[3]] ?? q.options[3],
-    ];
-    const shuffledCorrectIndex = Math.max(0, order.indexOf(q.correctIndex));
+  if (Array.isArray(attempt.questionIds) && attempt.questionIds.length > 0) {
+    return attempt.questionIds.map((qid, idx) => {
+      const q = byId.get(qid);
+      const selectedIdx = attempt.selectedIndices?.[idx] ?? -1;
+      if (!q) {
+        return {
+          questionId: qid,
+          stem: `Question ${qid}`,
+          shuffledOptions: ['Option A', 'Option B', 'Option C', 'Option D'],
+          shuffledCorrectIndex: selectedIdx >= 0 ? selectedIdx : 0,
+          optionOrder: [0, 1, 2, 3],
+          source: 'reading',
+          difficulty: 'comprehension',
+          explanation: 'Question details resolved from the lesson bank.',
+          category: 'general',
+        };
+      }
+      return {
+        questionId: q.id,
+        stem: q.stem,
+        shuffledOptions: [...q.options] as [string, string, string, string],
+        shuffledCorrectIndex: q.correctIndex,
+        optionOrder: [0, 1, 2, 3],
+        source: q.source,
+        timestamp: q.timestamp,
+        difficulty: q.difficulty,
+        explanation: q.explanation,
+        category: q.category || 'general',
+      };
+    });
+  }
 
-    return {
-      questionId: q.id,
-      stem: q.stem,
-      shuffledOptions,
-      shuffledCorrectIndex,
-      optionOrder: order,
-      source: q.source,
-      timestamp: q.timestamp,
-      difficulty: q.difficulty,
-      explanation: q.explanation,
-      category: q.category || 'general',
-    };
-  });
+  return [];
+}
+
+/**
+ * Populates a trainer-recovered 10/10 attempt with 10 real questions & matching correct answers
+ * from the lesson's question bank so both Trainee `/results` and Trainer `Inspect` can review them.
+ */
+export function hydrateTrainerRecoveredAttempt(
+  attempt: PageQuizAttempt,
+  bank: BankQuestion[],
+  existingUsedIds: string[] = []
+): { hydratedAttempt: PageQuizAttempt; addedQuestionIds: string[] } {
+  const usedSet = new Set(existingUsedIds);
+  const unused = bank.filter((q) => !usedSet.has(q.id));
+  const pool = unused.length >= DRAW_SIZE ? unused : bank;
+  const chosen = pool.slice(0, Math.min(DRAW_SIZE, pool.length));
+  const compactAnswers: CompactAttemptAnswer[] = chosen.map((q) => ({
+    questionId: q.id,
+    selectedOptionIndex: q.correctIndex,
+    optionOrder: [0, 1, 2, 3],
+    isCorrect: true,
+  }));
+
+  const hydratedAttempt: PageQuizAttempt = {
+    ...attempt,
+    source: attempt.source || 'trainer_recovered_10_of_10',
+    answers: compactAnswers,
+    questionIds: chosen.map((q) => q.id),
+    selectedIndices: compactAnswers.map((a) => a.selectedOptionIndex),
+    questions: undefined,
+    scoreCount: chosen.length,
+    totalCount: chosen.length,
+    score: 100,
+    pct: 100,
+    passed: true,
+    missedQuestionIds: [],
+  };
+
+  return {
+    hydratedAttempt,
+    addedQuestionIds: chosen.map((q) => q.id),
+  };
 }
 
 /**
@@ -292,6 +408,7 @@ export function gradeLessonAttempt(
     lessonId,
     pageId: lessonId,
     answers: compactAnswers,
+    questionIds: compactAnswers.map((a) => a.questionId),
     selectedIndices,
     scoreCount: correct,
     totalCount: activeDraw.questions.length,
@@ -299,7 +416,7 @@ export function gradeLessonAttempt(
     pct,
     passed,
     requiredPct,
-    attemptedAt: isoNow.slice(0, 16).replace('T', ' ') + ' EAT',
+    attemptedAt: formatEatDateTime(isoNow),
     submittedAt: isoNow,
     missedQuestionIds,
   };
