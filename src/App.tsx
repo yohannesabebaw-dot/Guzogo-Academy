@@ -18,6 +18,7 @@ const AppShell: React.FC = () => {
     activePage,
     isHydrated,
     isSavingProgress,
+    hasPendingOutbox,
     progressSaveError,
     retryProgressSave,
     dismissProgressSaveError,
@@ -27,15 +28,21 @@ const AppShell: React.FC = () => {
     return <LoginPage />;
   }
 
+  const showSyncBanner =
+    role === 'trainee' && (Boolean(progressSaveError) || hasPendingOutbox);
+
   return (
     <div className="min-h-screen flex flex-col bg-white text-brand-ink">
       <TopNav />
-      {progressSaveError && role === 'trainee' && (
+      {showSyncBanner && (
         <div
           role="alert"
           className="bg-brand-blue text-brand-yellow px-4 sm:px-6 lg:px-8 py-3 text-xs sm:text-sm font-bold flex flex-wrap items-center justify-between gap-3 no-print border-b border-brand-yellow/40"
         >
-          <span>{progressSaveError}</span>
+          <span>
+            {progressSaveError ||
+              'Offline / Save pending — will auto-sync when connected.'}
+          </span>
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -46,13 +53,15 @@ const AppShell: React.FC = () => {
               <RefreshCw className={`w-3.5 h-3.5 ${isSavingProgress ? 'animate-spin' : ''}`} />
               <span>{isSavingProgress ? 'Retrying...' : 'Retry Save'}</span>
             </button>
-            <button
-              type="button"
-              onClick={dismissProgressSaveError}
-              className="underline text-white text-xs"
-            >
-              Dismiss
-            </button>
+            {progressSaveError && (
+              <button
+                type="button"
+                onClick={dismissProgressSaveError}
+                className="underline text-white text-xs"
+              >
+                Dismiss
+              </button>
+            )}
           </div>
         </div>
       )}

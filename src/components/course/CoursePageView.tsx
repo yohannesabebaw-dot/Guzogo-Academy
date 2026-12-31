@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Clock,
+  CloudUpload,
   Lock,
   PanelLeftClose,
   PanelLeftOpen,
@@ -38,6 +39,9 @@ export const CoursePageView: React.FC = () => {
   const {
     state,
     isSavingProgress,
+    hasPendingOutbox,
+    lastSavedAt,
+    saveProgressNow,
     liveModules,
     imageUrlOverrides,
     isStrictLockedView,
@@ -56,6 +60,25 @@ export const CoursePageView: React.FC = () => {
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [flippedCardId, setFlippedCardId] = useState<string | null>(null);
+  const [manualSaveLabel, setManualSaveLabel] = useState<string | null>(null);
+  const [advanceSaveState, setAdvanceSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
+
+  useEffect(() => {
+    setAdvanceSaveState('idle');
+    setManualSaveLabel(null);
+  }, [state.activePageId]);
+
+  const handleManualSave = async () => {
+    setManualSaveLabel('Saving to cloud...');
+    const res = await saveProgressNow();
+    if (res.ok) {
+      setManualSaveLabel('Saved just now');
+    } else if (res.queuedOffline) {
+      setManualSaveLabel('Offline — queued for sync');
+    } else {
+      setManualSaveLabel('Save failed — retry above');
+    }
+  };
 
   // HARD ROUTE GUARD: Locked Module / Page Gate Screen (zero locked content leaked in DOM)
   if (blockedRouteReason && isStrictLockedView) {
@@ -225,6 +248,28 @@ export const CoursePageView: React.FC = () => {
                 );
               })}
             </div>
+
+            {isStrictLockedView && (
+              <div className="pt-3 border-t border-brand-border space-y-2">
+                <button
+                  type="button"
+                  disabled={isSavingProgress}
+                  onClick={() => void handleManualSave()}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-brand-border bg-brand-blue-tint text-brand-blue text-xs font-bold inline-flex items-center justify-center gap-2 hover:bg-brand-blue-soft/60 disabled:opacity-60"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  <span>{isSavingProgress ? 'Saving to cloud...' : 'Save Progress'}</span>
+                </button>
+                {(manualSaveLabel || hasPendingOutbox || lastSavedAt) && (
+                  <div className="text-[11px] text-center font-semibold text-brand-muted">
+                    {manualSaveLabel ||
+                      (hasPendingOutbox
+                        ? 'Save pending — offline queue'
+                        : 'Saved just now')}
+                  </div>
+                )}
+              </div>
+            )}
           </aside>
         )}
 
@@ -811,37 +856,84 @@ export const CoursePageView: React.FC = () => {
 
           {/* Mandatory Per-Page Completion & 10-Question Non-Repeating Accordion Flow */}
           {page.quiz && (
-            <LessonQuizGate moduleId={mod.id} pageId={page.id} />
+            <>
+              <LessonQuizGate moduleId={mod.id} pageId={page.id} />
+              {isStrictLockedView && (
+                <div className="rounded-2xl border border-brand-border bg-brand-blue-tint/50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 no-print">
+                  <span className="text-xs text-brand-muted font-medium">
+                    {manualSaveLabel
+                      ? manualSaveLabel
+                      : hasPendingOutbox
+                      ? 'Offline / Save pending — will auto-sync when connected.'
+                      : lastSavedAt
+                      ? 'Cloud progress synced · Saved just now'
+                      : 'Progress automatically backs up to GuzoGo Cloud.'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isSavingProgress}
+                    onClick={() => void handleManualSave()}
+                    className="px-4 py-2 rounded-xl border border-brand-border bg-white text-brand-blue text-xs font-bold inline-flex items-center gap-1.5 hover:bg-brand-blue-tint disabled:opacity-60"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    <span>{isSavingProgress ? 'Saving to cloud...' : 'Save Progress'}</span>
+                  </button>
+                </div>
+              )}
+            </>
           )}
 
           {/* Non-quiz Module 9 navigation footer */}
           {!page.quiz && (
             <div className="rounded-2xl border border-brand-border bg-white p-5 flex flex-wrap items-center justify-between gap-4 no-print">
-              <button
-                type="button"
-                disabled={!prevPage}
-                onClick={() => prevPage && openLessonPage(mod.id, prevPage.id)}
-                className="px-5 py-3 rounded-xl border border-brand-border text-[15px] font-bold text-brand-blue disabled:opacity-40 inline-flex items-center gap-2 min-h-[48px]"
-              >
-                <ArrowLeft className="w-4 h-4" />
-                <span>Previous</span>
-              </button>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  disabled={!prevPage}
+                  onClick={() => prevPage && openLessonPage(mod.id, prevPage.id)}
+                  className="px-5 py-3 rounded-xl border border-brand-border text-[15px] font-bold text-brand-blue disabled:opacity-40 inline-flex items-center gap-2 min-h-[48px]"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                  <span>Previous</span>
+                </button>
+                {isStrictLockedView && (
+                  <button
+                    type="button"
+                    disabled={isSavingProgress}
+                    onClick={() => void handleManualSave()}
+                    className="px-4 py-3 rounded-xl border border-brand-border bg-brand-blue-tint text-brand-blue text-xs font-bold inline-flex items-center gap-1.5 hover:bg-brand-blue-soft/60 disabled:opacity-60 min-h-[48px]"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    <span>{manualSaveLabel || 'Save Progress'}</span>
+                  </button>
+                )}
+              </div>
 
               {!page.showFinalExamEntry && (
                 <button
                   type="button"
-                  disabled={isSavingProgress}
-                  onClick={() => void markNonQuizPageCompleteAndContinue(mod.id, page.id)}
+                  disabled={isSavingProgress || advanceSaveState === 'saving'}
+                  onClick={async () => {
+                    setAdvanceSaveState('saving');
+                    const ok = await markNonQuizPageCompleteAndContinue(mod.id, page.id);
+                    setAdvanceSaveState(ok ? 'saved' : 'idle');
+                  }}
                   className="px-6 py-3 rounded-xl bg-brand-yellow text-brand-blue text-[16px] font-bold inline-flex items-center gap-2 min-h-[48px] disabled:opacity-60"
                 >
                   <span>
-                    {isSavingProgress
-                      ? 'Saving & Verifying...'
+                    {isSavingProgress || advanceSaveState === 'saving'
+                      ? 'Saving to cloud...'
+                      : advanceSaveState === 'saved'
+                      ? 'Saved ✓'
                       : nextPage
-                      ? 'Complete & Continue'
-                      : 'Open Certification'}
+                      ? 'Save & Continue to Next Page →'
+                      : mod.number < liveModules.length
+                      ? 'Save & Go to Next Module →'
+                      : 'Save & Open Certification →'}
                   </span>
-                  <ArrowRight className="w-4 h-4" />
+                  {advanceSaveState === 'idle' && !isSavingProgress && (
+                    <ArrowRight className="w-4 h-4" />
+                  )}
                 </button>
               )}
             </div>

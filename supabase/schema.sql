@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS public.users (
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_email ON public.users (email);
+CREATE INDEX IF NOT EXISTS idx_users_role_email ON public.users (role, email);
 CREATE INDEX IF NOT EXISTS idx_users_role_status ON public.users (role, status);
 
 -- 2. Isolated Per-Trainee Learning Progress
@@ -39,6 +40,8 @@ ALTER TABLE public.trainee_progress
 
 CREATE INDEX IF NOT EXISTS idx_trainee_progress_user_email
   ON public.trainee_progress (user_email);
+CREATE INDEX IF NOT EXISTS idx_trainee_progress_updated
+  ON public.trainee_progress (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_trainee_progress_last_active
   ON public.trainee_progress (last_active_at DESC);
 
@@ -52,6 +55,8 @@ CREATE TABLE IF NOT EXISTS public.trainee_progress_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_trainee_progress_history_email_created
+  ON public.trainee_progress_history (user_email, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_progress_history_email_time
   ON public.trainee_progress_history (user_email, created_at DESC);
 
 -- 4. Shared Trainer Course & Question Bank CMS Overrides
@@ -116,7 +121,7 @@ CREATE TRIGGER trg_course_overrides_updated_at
   BEFORE UPDATE ON public.course_overrides
   FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
 
--- Automatically snapshot OLD.progress_json BEFORE any UPDATE or DELETE on trainee_progress
+-- Fast snapshot trigger: records OLD.progress_json ONLY on DELETE or when passedPages / attempts change
 CREATE OR REPLACE FUNCTION public.snapshot_trainee_progress_history()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -125,22 +130,34 @@ SET search_path = ''
 AS $$
 DECLARE
   snapshot_reason TEXT;
+  old_passed_count INT;
+  new_passed_count INT;
+  old_attempts_json JSONB;
+  new_attempts_json JSONB;
 BEGIN
   IF TG_OP = 'DELETE' THEN
-    snapshot_reason := 'Auto-snapshot before trainee row deletion';
-  ELSE
+    INSERT INTO public.trainee_progress_history (user_email, progress_json, reason, created_at)
+    VALUES (lower(trim(OLD.user_email)), OLD.progress_json, 'Auto-snapshot before trainee row deletion', now());
+    RETURN OLD;
+  END IF;
+
+  old_passed_count := jsonb_array_length(COALESCE(OLD.progress_json->'completedPageIds', '[]'::jsonb));
+  new_passed_count := jsonb_array_length(COALESCE(NEW.progress_json->'completedPageIds', '[]'::jsonb));
+  old_attempts_json := COALESCE(OLD.progress_json->'lessonProgress', '{}'::jsonb);
+  new_attempts_json := COALESCE(NEW.progress_json->'lessonProgress', '{}'::jsonb);
+
+  IF old_passed_count IS DISTINCT FROM new_passed_count
+     OR old_attempts_json IS DISTINCT FROM new_attempts_json
+     OR COALESCE(OLD.progress_json->'day15ExamResult', 'null'::jsonb) IS DISTINCT FROM COALESCE(NEW.progress_json->'day15ExamResult', 'null'::jsonb)
+  THEN
     snapshot_reason := COALESCE(
       NULLIF(NEW.progress_json->>'lastMutationReason', ''),
       'Auto-snapshot before progress update'
     );
+    INSERT INTO public.trainee_progress_history (user_email, progress_json, reason, created_at)
+    VALUES (lower(trim(OLD.user_email)), OLD.progress_json, snapshot_reason, now());
   END IF;
 
-  INSERT INTO public.trainee_progress_history (user_email, progress_json, reason, created_at)
-  VALUES (lower(trim(OLD.user_email)), OLD.progress_json, snapshot_reason, now());
-
-  IF TG_OP = 'DELETE' THEN
-    RETURN OLD;
-  END IF;
   RETURN NEW;
 END;
 $$;

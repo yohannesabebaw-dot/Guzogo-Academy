@@ -42,6 +42,7 @@ export const LessonQuizGate: React.FC<LessonQuizGateProps> = ({
     Boolean(isConfirmed && (lessonProg?.activeDraw || !existingAttempt))
   );
   const [selected, setSelected] = useState<Record<number, number>>({});
+  const [submitFeedback, setSubmitFeedback] = useState<'idle' | 'saving' | 'saved'>('idle');
 
   // Drawn question set for the active attempt
   const expectedDrawSize = Math.min(10, bank.length);
@@ -59,6 +60,7 @@ export const LessonQuizGate: React.FC<LessonQuizGateProps> = ({
 
   useEffect(() => {
     setSelected({});
+    setSubmitFeedback('idle');
     const confirmed = state.confirmedCompletionPages.includes(pageId);
     const prog = state.lessonProgress[pageId];
     if (confirmed && prog?.activeDraw) {
@@ -87,9 +89,11 @@ export const LessonQuizGate: React.FC<LessonQuizGateProps> = ({
   };
 
   const handleCompleteAndContinue = async () => {
-    if (!allAnswered || isSavingProgress) return;
+    if (!allAnswered || isSavingProgress || submitFeedback === 'saving') return;
+    setSubmitFeedback('saving');
     const indices = drawnQuestions.map((_, idx) => selected[idx]);
-    await submitPageQuizAttempt(moduleId, pageId, indices);
+    const ok = await submitPageQuizAttempt(moduleId, pageId, indices);
+    setSubmitFeedback(ok ? 'saved' : 'idle');
   };
 
   return (
@@ -256,24 +260,34 @@ export const LessonQuizGate: React.FC<LessonQuizGateProps> = ({
 
               <div className="pt-4 border-t border-brand-border flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <span className="text-sm text-brand-muted">
-                  {isSavingProgress
-                    ? 'Saving and verifying your answers with Supabase...'
+                  {isSavingProgress || submitFeedback === 'saving'
+                    ? 'Saving to cloud...'
+                    : submitFeedback === 'saved'
+                    ? 'Saved ✓'
                     : allAnswered
-                    ? `All ${drawnQuestions.length} questions answered. Submit to view your graded Results Review page.`
-                    : `Answer all ${drawnQuestions.length} questions to activate Complete and Continue (${drawnQuestions.length - answeredCount} left).`}
+                    ? `All ${drawnQuestions.length} questions answered. Save directly to cloud & review results.`
+                    : `Answer all ${drawnQuestions.length} questions to submit (${drawnQuestions.length - answeredCount} left).`}
                 </span>
                 <button
                   type="button"
-                  disabled={!allAnswered || isSavingProgress}
+                  disabled={!allAnswered || isSavingProgress || submitFeedback === 'saving'}
                   onClick={() => void handleCompleteAndContinue()}
                   className={`px-7 py-3.5 rounded-xl font-bold text-[16px] inline-flex items-center justify-center gap-2 transition-all min-h-[50px] ${
-                    allAnswered && !isSavingProgress
+                    allAnswered && !isSavingProgress && submitFeedback !== 'saving'
                       ? 'bg-brand-yellow text-brand-blue hover:brightness-95 shadow-sm'
                       : 'bg-[#F2F2F7] text-[#9B9AB4] border border-[#DCDCE8] cursor-not-allowed'
                   }`}
                 >
-                  <span>{isSavingProgress ? 'Saving & Verifying...' : 'Complete and Continue'}</span>
-                  <ArrowRight className="w-4 h-4" />
+                  <span>
+                    {isSavingProgress || submitFeedback === 'saving'
+                      ? 'Saving to cloud...'
+                      : submitFeedback === 'saved'
+                      ? 'Saved ✓'
+                      : 'Save Quiz & View Results →'}
+                  </span>
+                  {submitFeedback === 'idle' && !isSavingProgress && (
+                    <ArrowRight className="w-4 h-4" />
+                  )}
                 </button>
               </div>
             </div>

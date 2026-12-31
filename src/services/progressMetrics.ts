@@ -8,6 +8,7 @@ export interface PageProgressSummary {
   status: 'Passed' | 'Current' | 'Locked';
   bestScorePct: number | null;
   attemptsCount: number;
+  awaitingDeviceQuizLog: boolean;
 }
 
 export interface ModuleProgressSummary {
@@ -38,6 +39,7 @@ export interface TraineeProgressMetrics {
   submittedAttemptsCount: number;
   accountsReadyCount: number;
   hasActivity: boolean;
+  awaitingQuizLogCount: number;
   lastActiveAt: string | null;
   progressState: 'Not Started' | 'In Progress' | 'Completed';
   certStatus: string;
@@ -49,22 +51,27 @@ export function isLivePagePassed(st: LearnerState, page: LessonPage): boolean {
   const recoveredIds = Array.isArray(st.trainerRecoveredPageIds)
     ? st.trainerRecoveredPageIds
     : [];
-  const isRecovered = recoveredIds.includes(page.id) && completedIds.includes(page.id);
+  const positionSyncIds = Array.isArray(st.trainerPositionSyncPageIds)
+    ? st.trainerPositionSyncPageIds
+    : [];
+  const isTrainerSynced =
+    (recoveredIds.includes(page.id) || positionSyncIds.includes(page.id)) &&
+    completedIds.includes(page.id);
 
   if (page.quiz) {
     const prog = st.lessonProgress?.[page.id];
     const legacyAttempt = st.quizAttempts?.[page.id];
     const passedQuiz = prog ? Boolean(prog.passed) : Boolean(legacyAttempt?.passed);
-    if (!passedQuiz && !isRecovered) return false;
+    if (!passedQuiz && !isTrainerSynced) return false;
     const signOffId = page.quiz.requireTrainerPlatformSignOff;
-    if (signOffId && !st.platformAccounts?.[signOffId]?.trainerVerified && !isRecovered) {
+    if (signOffId && !st.platformAccounts?.[signOffId]?.trainerVerified && !isTrainerSynced) {
       return false;
     }
     return completedIds.includes(page.id);
   }
 
   if (page.showFinalExamEntry) {
-    return st.day15ExamResult?.passed === true || isRecovered;
+    return st.day15ExamResult?.passed === true || isTrainerSynced;
   }
 
   return completedIds.includes(page.id);
@@ -189,7 +196,8 @@ export function computeTraineeProgressMetrics(
     (st.watchedVideoIds?.length || 0) > 0 ||
     (st.shadowingLogs?.length || 0) > 0 ||
     Boolean(st.day15ExamResult) ||
-    (st.trainerRecoveredPageIds?.length || 0) > 0;
+    (st.trainerRecoveredPageIds?.length || 0) > 0 ||
+    (st.trainerPositionSyncPageIds?.length || 0) > 0;
 
   const lastActiveAt = hasActivity && st.lastActiveAt ? st.lastActiveAt : null;
 
@@ -211,6 +219,9 @@ export function computeTraineeProgressMetrics(
     ? 'Completed'
     : 'In Progress';
 
+  const positionSyncSet = new Set(st.trainerPositionSyncPageIds || []);
+  let awaitingQuizLogCount = 0;
+
   const moduleBreakdown: ModuleProgressSummary[] = modules.map((mod) => {
     const modUnlocked = mod.number <= highestUnlockedModule;
     let modPassed = 0;
@@ -220,6 +231,9 @@ export function computeTraineeProgressMetrics(
       if (passed) modPassed += 1;
       const prog = st.lessonProgress?.[p.id];
       const attemptsCount = prog?.attempts?.length || (st.quizAttempts?.[p.id] ? 1 : 0);
+      const awaitingDeviceQuizLog =
+        Boolean(p.quiz) && passed && positionSyncSet.has(p.id) && attemptsCount === 0;
+      if (awaitingDeviceQuizLog) awaitingQuizLogCount += 1;
       const bestScorePct =
         attemptsCount > 0
           ? prog?.attempts?.length
@@ -244,6 +258,7 @@ export function computeTraineeProgressMetrics(
         status,
         bestScorePct,
         attemptsCount,
+        awaitingDeviceQuizLog,
       };
     });
 
@@ -276,6 +291,7 @@ export function computeTraineeProgressMetrics(
     submittedAttemptsCount,
     accountsReadyCount,
     hasActivity,
+    awaitingQuizLogCount,
     lastActiveAt,
     progressState,
     certStatus,

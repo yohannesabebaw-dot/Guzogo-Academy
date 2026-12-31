@@ -7,6 +7,7 @@ import { VIDEO_RESOURCES } from '../data/videos';
 import {
   getSupabaseClient,
   getSupabaseConfigStatus,
+  getSupabaseCredentials,
   isSupabaseConfigured,
 } from '../lib/supabase';
 import {
@@ -38,10 +39,13 @@ const SESSION_STORAGE_KEY = 'guzogo_academy:session';
 const USERS_DIRECTORY_KEY = 'guzogo_academy:users';
 const SEED_VERSION_KEY = 'guzogo_academy:seed_v6';
 const PROGRESS_CACHE_PREFIX = 'guzogo_academy:progress:';
+const OUTBOX_CACHE_PREFIX = 'guzogo_academy:outbox:';
 const LEGACY_USER_PREFIX = 'guzogo_academy:user:';
 const LEGACY_MERGED_PREFIX = 'guzogo_academy:legacy_merged:';
 const ADMIN_STORAGE_KEY = 'guzogo_academy:admin';
+const CMS_VERSION_KEY = 'guzogo_academy:cms_version';
 const CMS_OVERRIDE_ROW_ID = 'global_cms_state';
+const SAVE_TIMEOUT_MS = 8000;
 
 const SHARED_UNSCOPED_PROGRESS_KEYS = [
   'guzogo_progress',
@@ -102,6 +106,107 @@ export function getUserStorageKey(email: string): string {
   return `${PROGRESS_CACHE_PREFIX}${normalizeEmail(email)}`;
 }
 
+export function getOutboxStorageKey(email: string): string {
+  return `${OUTBOX_CACHE_PREFIX}${normalizeEmail(email)}`;
+}
+
+export interface OutboxRecord {
+  userEmail: string;
+  state: LearnerState;
+  reason: string;
+  queuedAt: string;
+}
+
+function withTimeout<T>(
+  promise: PromiseLike<T>,
+  ms = SAVE_TIMEOUT_MS,
+  timeoutMessage = `Cloud save timed out after ${Math.round(ms / 1000)}s.`
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(timeoutMessage)), ms);
+    Promise.resolve(promise)
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+function compactAttempt(attempt: PageQuizAttempt): PageQuizAttempt {
+  const answers =
+    Array.isArray(attempt.answers) && attempt.answers.length > 0
+      ? attempt.answers
+      : Array.isArray(attempt.questions)
+      ? attempt.questions.map((q, idx) => {
+          const chosenIdx = attempt.selectedIndices?.[idx] ?? -1;
+          return {
+            questionId: q.questionId,
+            selectedOptionIndex: chosenIdx,
+            optionOrder: q.optionOrder,
+            isCorrect: chosenIdx === q.shuffledCorrectIndex,
+          };
+        })
+      : [];
+
+  return {
+    attemptId: attempt.attemptId || `${attempt.pageId}-a${attempt.attemptNumber}`,
+    attemptNumber: attempt.attemptNumber,
+    round: attempt.round,
+    lessonId: attempt.lessonId || attempt.pageId,
+    pageId: attempt.pageId,
+    answers,
+    selectedIndices: attempt.selectedIndices || answers.map((a) => a.selectedOptionIndex),
+    scoreCount: attempt.scoreCount,
+    totalCount: attempt.totalCount,
+    pct: attempt.pct,
+    passed: attempt.passed,
+    requiredPct: attempt.requiredPct,
+    attemptedAt: attempt.attemptedAt,
+    submittedAt: attempt.submittedAt || attempt.attemptedAt,
+    missedQuestionIds: attempt.missedQuestionIds || [],
+  };
+}
+
+function compactLearnerStateForRemote(state: LearnerState): LearnerState {
+  const cloned = cloneValue(state);
+  const compactLessonProgress: Record<string, LessonProgress> = {};
+
+  Object.entries(cloned.lessonProgress || {}).forEach(([lessonId, lp]) => {
+    compactLessonProgress[lessonId] = {
+      ...lp,
+      attempts: (lp.attempts || []).map(compactAttempt),
+      activeDraw: lp.activeDraw ? cloneValue(lp.activeDraw) : null,
+    };
+  });
+
+  const compactQuizAttempts: Record<string, PageQuizAttempt> = {};
+  Object.entries(cloned.quizAttempts || {}).forEach(([k, att]) => {
+    compactQuizAttempts[k] = compactAttempt(att);
+  });
+
+  // Automatically clear trainerPositionSync markers for any page that now has real quiz attempts
+  const cleanedPositionSyncIds = Array.from(
+    new Set(
+      (cloned.trainerPositionSyncPageIds || []).filter(
+        (pid) => (compactLessonProgress[pid]?.attempts?.length || 0) === 0
+      )
+    )
+  );
+
+  return {
+    ...cloned,
+    lessonProgress: compactLessonProgress,
+    quizAttempts: compactQuizAttempts,
+    trainerPositionSyncPageIds: cleanedPositionSyncIds,
+    // Omit static cohortRecords array from trainee progress_json rows to keep payload compact
+    cohortRecords: [],
+  };
+}
+
 function getLegacyUserKey(email: string): string {
   return `${LEGACY_USER_PREFIX}${normalizeEmail(email)}`;
 }
@@ -148,6 +253,9 @@ function hasGenuineTraineeActivity(st: Partial<LearnerState>): boolean {
   const recoveredCount = Array.isArray(st.trainerRecoveredPageIds)
     ? st.trainerRecoveredPageIds.length
     : 0;
+  const positionSyncCount = Array.isArray(st.trainerPositionSyncPageIds)
+    ? st.trainerPositionSyncPageIds.length
+    : 0;
   const confirmedCount = Array.isArray(st.confirmedCompletionPages)
     ? st.confirmedCompletionPages.length
     : 0;
@@ -161,6 +269,7 @@ function hasGenuineTraineeActivity(st: Partial<LearnerState>): boolean {
   return (
     completedCount > 0 ||
     recoveredCount > 0 ||
+    positionSyncCount > 0 ||
     confirmedCount > 0 ||
     watchedCount > 0 ||
     shadowingCount > 0 ||
@@ -213,8 +322,9 @@ function mergeLessonProgressMaps(
 
     const attemptMap = new Map<string, PageQuizAttempt>();
     [...(r.attempts || []), ...(l.attempts || [])].forEach((att) => {
-      const key = `${att.pageId || lessonId}::${att.attemptNumber}::${att.attemptedAt}`;
-      if (!attemptMap.has(key)) attemptMap.set(key, cloneValue(att));
+      const key =
+        att.attemptId || `${att.pageId || lessonId}::${att.attemptNumber}::${att.attemptedAt}`;
+      if (!attemptMap.has(key)) attemptMap.set(key, compactAttempt(cloneValue(att)));
     });
     const combinedAttempts = Array.from(attemptMap.values()).sort((a, b) => {
       if (a.attemptNumber !== b.attemptNumber) return a.attemptNumber - b.attemptNumber;
@@ -293,6 +403,16 @@ function mergeFurtherAheadLearnerState(
       ...(localState.trainerRecoveredPageIds || []),
     ])
   );
+  const lessonProgress = mergeLessonProgressMaps(
+    remoteState.lessonProgress || {},
+    localState.lessonProgress || {}
+  );
+  const trainerPositionSyncPageIds = Array.from(
+    new Set([
+      ...(remoteState.trainerPositionSyncPageIds || []),
+      ...(localState.trainerPositionSyncPageIds || []),
+    ])
+  ).filter((pid) => (lessonProgress[pid]?.attempts?.length || 0) === 0);
   const confirmedCompletionPages = Array.from(
     new Set([
       ...(remoteState.confirmedCompletionPages || []),
@@ -301,11 +421,6 @@ function mergeFurtherAheadLearnerState(
   );
   const watchedVideoIds = Array.from(
     new Set([...(remoteState.watchedVideoIds || []), ...(localState.watchedVideoIds || [])])
-  );
-
-  const lessonProgress = mergeLessonProgressMaps(
-    remoteState.lessonProgress || {},
-    localState.lessonProgress || {}
   );
   const quizScores = mergeQuizScoresMaps(
     remoteState.quizScores || {},
@@ -392,6 +507,8 @@ function mergeFurtherAheadLearnerState(
     cohortLabel: userMeta?.cohortNote || localState.cohortLabel || remoteState.cohortLabel,
     completedPageIds,
     trainerRecoveredPageIds,
+    trainerPositionSyncPageIds,
+    positionSyncMeta: localState.positionSyncMeta || remoteState.positionSyncMeta,
     confirmedCompletionPages,
     watchedVideoIds,
     lessonProgress,
@@ -434,6 +551,11 @@ function isMergedAheadOfRemote(
 
   const remoteRecovered = new Set(remoteState.trainerRecoveredPageIds || []);
   if ((merged.trainerRecoveredPageIds || []).some((id) => !remoteRecovered.has(id))) return true;
+
+  const remotePositionSync = new Set(remoteState.trainerPositionSyncPageIds || []);
+  if ((merged.trainerPositionSyncPageIds || []).some((id) => !remotePositionSync.has(id))) {
+    return true;
+  }
 
   const remoteConfirmed = new Set(remoteState.confirmedCompletionPages || []);
   if ((merged.confirmedCompletionPages || []).some((id) => !remoteConfirmed.has(id))) {
@@ -494,6 +616,9 @@ function rowToLearnerState(
     trainerRecoveredPageIds: Array.isArray(parsed.trainerRecoveredPageIds)
       ? [...parsed.trainerRecoveredPageIds]
       : [],
+    trainerPositionSyncPageIds: Array.isArray(parsed.trainerPositionSyncPageIds)
+      ? [...parsed.trainerPositionSyncPageIds]
+      : [],
     confirmedCompletionPages: Array.isArray(parsed.confirmedCompletionPages)
       ? [...parsed.confirmedCompletionPages]
       : [],
@@ -501,6 +626,10 @@ function rowToLearnerState(
     lessonProgress: parsed.lessonProgress ? cloneValue(parsed.lessonProgress) : {},
     quizAttempts: parsed.quizAttempts ? cloneValue(parsed.quizAttempts) : {},
     quizScores: parsed.quizScores ? cloneValue(parsed.quizScores) : {},
+    cohortRecords:
+      Array.isArray(parsed.cohortRecords) && parsed.cohortRecords.length > 0
+        ? cloneValue(parsed.cohortRecords)
+        : base.cohortRecords,
     platformAccounts: {
       ...base.platformAccounts,
       ...(parsed.platformAccounts ? cloneValue(parsed.platformAccounts) : {}),
@@ -600,32 +729,43 @@ async function upsertAndVerifyTraineeProgressRow(
   lastActiveAt: string | null,
   modules: CourseModule[] = COURSE_MODULES
 ): Promise<{ ok: true; verifiedState: LearnerState } | { ok: false; error: string }> {
+  const compactPayload = compactLearnerStateForRemote({
+    ...payload,
+    userEmail: normalizedEmail,
+  });
+
   const executeUpsert = async (includeNullTimestamp: boolean) => {
     if (includeNullTimestamp) {
-      return sb
+      return withTimeout(
+        sb
+          .from('trainee_progress')
+          .upsert(
+            {
+              user_email: normalizedEmail,
+              progress_json: compactPayload,
+              last_active_at: lastActiveAt,
+            },
+            { onConflict: 'user_email' }
+          )
+          .select('user_email, updated_at, last_active_at')
+          .single(),
+        SAVE_TIMEOUT_MS
+      );
+    }
+    return withTimeout(
+      sb
         .from('trainee_progress')
         .upsert(
           {
             user_email: normalizedEmail,
-            progress_json: payload,
-            last_active_at: lastActiveAt,
+            progress_json: compactPayload,
           },
           { onConflict: 'user_email' }
         )
-        .select('*')
-        .single();
-    }
-    return sb
-      .from('trainee_progress')
-      .upsert(
-        {
-          user_email: normalizedEmail,
-          progress_json: payload,
-        },
-        { onConflict: 'user_email' }
-      )
-      .select('*')
-      .single();
+        .select('user_email, updated_at, last_active_at')
+        .single(),
+      SAVE_TIMEOUT_MS
+    );
   };
 
   let res = await executeUpsert(true);
@@ -639,30 +779,154 @@ async function upsertAndVerifyTraineeProgressRow(
     return { ok: false, error: errMsg };
   }
 
-  const returnedRow = res.data as DbProgressRow;
-  if (normalizeEmail(returnedRow.user_email) !== normalizedEmail) {
+  const returnedMeta = res.data as {
+    user_email: string;
+    updated_at?: string | null;
+    last_active_at?: string | null;
+  };
+  if (normalizeEmail(returnedMeta.user_email) !== normalizedEmail) {
     return {
       ok: false,
-      error: `Row verification mismatch: expected ${normalizedEmail}, got ${returnedRow.user_email}.`,
+      error: `Row verification mismatch: expected ${normalizedEmail}, got ${returnedMeta.user_email}.`,
     };
   }
 
-  const returnedCompleted = new Set(returnedRow.progress_json?.completedPageIds || []);
-  const missingPages = (payload.completedPageIds || []).filter((id) => !returnedCompleted.has(id));
-  if (missingPages.length > 0) {
-    return {
-      ok: false,
-      error: `Verification failed: saved row is missing completed pages (${missingPages.join(', ')}).`,
-    };
-  }
-
-  const verifiedState = rowToLearnerState(normalizedEmail, undefined, returnedRow);
+  const verifiedState = rowToLearnerState(normalizedEmail, undefined, {
+    user_email: normalizedEmail,
+    progress_json: compactPayload,
+    last_active_at: returnedMeta.last_active_at ?? lastActiveAt,
+    updated_at: returnedMeta.updated_at,
+  });
   const metrics = computeTraineeProgressMetrics(verifiedState, modules);
   verifiedState.activeModuleId = metrics.currentModuleId;
   verifiedState.activePageId = metrics.currentPageId;
   verifiedState.remoteSynced = true;
 
   return { ok: true, verifiedState };
+}
+
+function parseOwnedLearnerPayload(
+  raw: string,
+  email: string,
+  dirMeta?: Partial<ManagedUser>
+): LearnerState | null {
+  try {
+    const parsedRaw = JSON.parse(raw) as
+      | (Partial<LearnerState> & { user_email?: string; state?: Partial<LearnerState> })
+      | null;
+    if (!parsedRaw || typeof parsedRaw !== 'object') return null;
+
+    // Support both raw LearnerState payloads and OutboxRecord envelopes ({ userEmail, state })
+    const inner =
+      parsedRaw.state && typeof parsedRaw.state === 'object' ? parsedRaw.state : parsedRaw;
+    const taggedEmail = normalizeEmail(
+      parsedRaw.userEmail || parsedRaw.user_email || inner.userEmail || ''
+    );
+    if (!taggedEmail || taggedEmail !== email) {
+      return null;
+    }
+
+    const base = createDefaultLearnerState(email, dirMeta);
+    const merged: LearnerState = {
+      ...base,
+      ...cloneValue(inner),
+      userEmail: email,
+      traineeName: dirMeta?.fullName || inner.traineeName || base.traineeName,
+      cohortLabel: dirMeta?.cohortNote || inner.cohortLabel || base.cohortLabel,
+      completedPageIds: Array.isArray(inner.completedPageIds)
+        ? [...inner.completedPageIds]
+        : [],
+      trainerRecoveredPageIds: Array.isArray(inner.trainerRecoveredPageIds)
+        ? [...inner.trainerRecoveredPageIds]
+        : [],
+      trainerPositionSyncPageIds: Array.isArray(inner.trainerPositionSyncPageIds)
+        ? [...inner.trainerPositionSyncPageIds]
+        : [],
+      confirmedCompletionPages: Array.isArray(inner.confirmedCompletionPages)
+        ? [...inner.confirmedCompletionPages]
+        : [],
+      watchedVideoIds: Array.isArray(inner.watchedVideoIds)
+        ? [...inner.watchedVideoIds]
+        : [],
+      lessonProgress: inner.lessonProgress ? cloneValue(inner.lessonProgress) : {},
+      quizAttempts: inner.quizAttempts ? cloneValue(inner.quizAttempts) : {},
+      quizScores: inner.quizScores ? cloneValue(inner.quizScores) : {},
+      platformAccounts: {
+        ...base.platformAccounts,
+        ...(inner.platformAccounts ? cloneValue(inner.platformAccounts) : {}),
+      },
+      shadowingLogs: Array.isArray(inner.shadowingLogs)
+        ? cloneValue(inner.shadowingLogs)
+        : [],
+      reverseShadowingChecks: {
+        ...base.reverseShadowingChecks,
+        ...(inner.reverseShadowingChecks || {}),
+      },
+      rolePlayRubric: {
+        ...base.rolePlayRubric,
+        ...(inner.rolePlayRubric || {}),
+      },
+    };
+    if (!hasGenuineTraineeActivity(merged)) {
+      merged.lastActiveAt = undefined;
+    }
+    return merged;
+  } catch {
+    return null;
+  }
+}
+
+function collectAllEmailScopedDeviceStates(
+  emailInput: string,
+  dirMeta?: Partial<ManagedUser>
+): { states: LearnerState[]; legacyKeysFound: string[]; outboxFound: boolean } {
+  clearSharedUnscopedProgressKeys();
+  const email = normalizeEmail(emailInput);
+  if (!email || email === 'trainer-preview@guzogo.com') {
+    return { states: [], legacyKeysFound: [], outboxFound: false };
+  }
+
+  const states: LearnerState[] = [];
+  const legacyKeysFound: string[] = [];
+  let outboxFound = false;
+  const inspectedKeys = new Set<string>();
+
+  const inspectKey = (key: string, isLegacy = false, isOutbox = false) => {
+    if (inspectedKeys.has(key)) return;
+    inspectedKeys.add(key);
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return;
+      const parsed = parseOwnedLearnerPayload(raw, email, dirMeta);
+      if (!parsed) return;
+      states.push(parsed);
+      if (isLegacy) legacyKeysFound.push(key);
+      if (isOutbox) outboxFound = true;
+    } catch {
+      // Ignore storage access errors
+    }
+  };
+
+  inspectKey(getUserStorageKey(email), false, false);
+  inspectKey(getLegacyUserKey(email), true, false);
+  inspectKey(getOutboxStorageKey(email), false, true);
+
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || inspectedKeys.has(key)) continue;
+      if (key === SESSION_STORAGE_KEY || key === USERS_DIRECTORY_KEY || key === ADMIN_STORAGE_KEY) {
+        continue;
+      }
+      if (key.toLowerCase().includes(email)) {
+        inspectKey(key, !key.startsWith(PROGRESS_CACHE_PREFIX) && !key.startsWith(OUTBOX_CACHE_PREFIX));
+      }
+    }
+  } catch {
+    // Ignore storage enumeration failures
+  }
+
+  return { states, legacyKeysFound, outboxFound };
 }
 
 function readTaggedCachedUserState(emailInput: string): LearnerState | null {
@@ -675,56 +939,14 @@ function readTaggedCachedUserState(emailInput: string): LearnerState | null {
     try {
       const raw = localStorage.getItem(key);
       if (!raw) return null;
-      const parsed = JSON.parse(raw) as Partial<LearnerState> & { user_email?: string };
-      const taggedEmail = normalizeEmail(parsed?.userEmail || parsed?.user_email || '');
-      if (!taggedEmail || taggedEmail !== email) {
+      const parsed = parseOwnedLearnerPayload(raw, email, dirMeta);
+      if (!parsed) {
         console.warn(
-          `[GuzoGo Storage] Ignoring untagged or mismatched cached progress at ${key} (tagged=${taggedEmail || 'none'}, expected=${email})`
+          `[GuzoGo Storage] Ignoring untagged or mismatched cached progress at ${key} (expected=${email})`
         );
         return null;
       }
-      const base = createDefaultLearnerState(email, dirMeta);
-      const merged: LearnerState = {
-        ...base,
-        ...cloneValue(parsed),
-        userEmail: email,
-        traineeName: dirMeta?.fullName || parsed.traineeName || base.traineeName,
-        cohortLabel: dirMeta?.cohortNote || parsed.cohortLabel || base.cohortLabel,
-        completedPageIds: Array.isArray(parsed.completedPageIds)
-          ? [...parsed.completedPageIds]
-          : [],
-        trainerRecoveredPageIds: Array.isArray(parsed.trainerRecoveredPageIds)
-          ? [...parsed.trainerRecoveredPageIds]
-          : [],
-        confirmedCompletionPages: Array.isArray(parsed.confirmedCompletionPages)
-          ? [...parsed.confirmedCompletionPages]
-          : [],
-        watchedVideoIds: Array.isArray(parsed.watchedVideoIds)
-          ? [...parsed.watchedVideoIds]
-          : [],
-        lessonProgress: parsed.lessonProgress ? cloneValue(parsed.lessonProgress) : {},
-        quizAttempts: parsed.quizAttempts ? cloneValue(parsed.quizAttempts) : {},
-        quizScores: parsed.quizScores ? cloneValue(parsed.quizScores) : {},
-        platformAccounts: {
-          ...base.platformAccounts,
-          ...(parsed.platformAccounts ? cloneValue(parsed.platformAccounts) : {}),
-        },
-        shadowingLogs: Array.isArray(parsed.shadowingLogs)
-          ? cloneValue(parsed.shadowingLogs)
-          : [],
-        reverseShadowingChecks: {
-          ...base.reverseShadowingChecks,
-          ...(parsed.reverseShadowingChecks || {}),
-        },
-        rolePlayRubric: {
-          ...base.rolePlayRubric,
-          ...(parsed.rolePlayRubric || {}),
-        },
-      };
-      if (!hasGenuineTraineeActivity(merged)) {
-        merged.lastActiveAt = undefined;
-      }
-      return merged;
+      return parsed;
     } catch {
       return null;
     }
@@ -762,6 +984,7 @@ export function createDefaultLearnerState(
     cohortLabel: userMeta?.cohortNote || 'Batch 2026-Q4 · Solget Travel PLC',
     completedPageIds: [],
     trainerRecoveredPageIds: [],
+    trainerPositionSyncPageIds: [],
     confirmedCompletionPages: [],
     watchedVideoIds: [],
     lessonProgress: {},
@@ -1367,32 +1590,55 @@ export const storageService = {
   },
 
   /**
-   * Loads a single trainee's progress from Supabase (merging any duplicate case-variant rows),
-   * never overwriting a further-ahead Supabase row with older localStorage.
-   * Immediately refreshes email-scoped localStorage cache to match the verified remote state.
+   * Automatic additive device-sync routine (`syncDeviceProgressToSupabase`):
+   * Scans ONLY email-scoped keys belonging to the exact signed-in email,
+   * merges additively against the current Supabase row (never shrinking remote),
+   * and upserts to Supabase + clears any pending outbox if device holds newer progress.
    */
-  async loadUserStateRemote(
+  async syncDeviceProgressToSupabase(
     emailInput: string,
     modules: CourseModule[] = COURSE_MODULES
-  ): Promise<{ ok: boolean; state: LearnerState; error?: string }> {
+  ): Promise<{
+    ok: boolean;
+    state: LearnerState;
+    uploadedFromDevice: boolean;
+    error?: string;
+  }> {
     const email = normalizeEmail(emailInput);
+    if (!email || email === 'trainer-preview@guzogo.com') {
+      return {
+        ok: true,
+        state: createDefaultLearnerState(email),
+        uploadedFromDevice: false,
+      };
+    }
+
     const dirMeta = this.findUserByEmail(email);
+    const { states: deviceStates, legacyKeysFound, outboxFound } =
+      collectAllEmailScopedDeviceStates(email, dirMeta);
+
+    let combinedDeviceState: LearnerState | null = null;
+    for (const devState of deviceStates) {
+      combinedDeviceState = combinedDeviceState
+        ? mergeFurtherAheadLearnerState(email, dirMeta, combinedDeviceState, devState, modules)
+        : devState;
+    }
+
     const sb = getSupabaseClient();
     if (!sb) {
-      const local = this.loadUserState(email);
-      logProgressSync(email, 'hydrate', local, 'local-offline', modules);
-      return { ok: true, state: local };
+      const local = combinedDeviceState || this.loadUserState(email);
+      logProgressSync(email, 'device-sync', local, 'local-offline', modules);
+      return { ok: true, state: local, uploadedFromDevice: false };
     }
 
     try {
       const fetchRes = await fetchMatchingProgressRowsRemote(sb, email);
       if (!fetchRes.ok) {
-        console.error('[ProgressSync] loadUserStateRemote error:', fetchRes.error);
-        const fallback = this.loadUserState(email);
-        logProgressSync(email, 'hydrate-error-fallback', fallback, fetchRes.error || 'error', modules);
+        const fallback = combinedDeviceState || this.loadUserState(email);
         return {
           ok: false,
           state: fallback,
+          uploadedFromDevice: false,
           error: fetchRes.error,
         };
       }
@@ -1404,61 +1650,74 @@ export const storageService = {
         modules
       );
 
-      let alreadyMigrated = false;
-      try {
-        alreadyMigrated = localStorage.getItem(getLegacyMergedKey(email)) === '1';
-      } catch {
-        alreadyMigrated = false;
-      }
+      const merged = combinedDeviceState
+        ? mergeFurtherAheadLearnerState(email, dirMeta, remoteState, combinedDeviceState, modules)
+        : remoteState;
 
-      // Check local cache ONLY if explicitly tagged with exact normalized email
-      const taggedLocal = readTaggedCachedUserState(email);
-      if (!alreadyMigrated || hadDuplicates || !hasRemoteRow) {
-        const merged = taggedLocal
-          ? mergeFurtherAheadLearnerState(email, dirMeta, remoteState, taggedLocal, modules)
-          : remoteState;
+      const ahead =
+        !hasRemoteRow ||
+        hadDuplicates ||
+        outboxFound ||
+        (combinedDeviceState ? isMergedAheadOfRemote(merged, true, remoteState) : false);
 
-        const needsUpsert =
-          !hasRemoteRow ||
-          hadDuplicates ||
-          (taggedLocal ? isMergedAheadOfRemote(merged, true, remoteState) : false);
+      if (ahead) {
+        const activeTs = hasGenuineTraineeActivity(merged)
+          ? merged.lastActiveAt || new Date().toISOString()
+          : null;
+        const payload: LearnerState = {
+          ...cloneValue(merged),
+          userEmail: email,
+          lastActiveAt: activeTs || undefined,
+          lastMutationReason: outboxFound
+            ? 'Flushed offline outbox to cloud'
+            : !hasRemoteRow
+            ? 'Initial starter row created'
+            : 'Synced ahead device progress to cloud',
+          remoteSynced: true,
+        };
 
-        if (needsUpsert) {
-          const activeTs = hasGenuineTraineeActivity(merged)
-            ? merged.lastActiveAt || new Date().toISOString()
-            : null;
-          const payload: LearnerState = {
-            ...cloneValue(merged),
-            userEmail: email,
-            lastActiveAt: activeTs || undefined,
-            lastMutationReason: !hasRemoteRow
-              ? 'Initial starter row created'
-              : hadDuplicates
-              ? 'Merged duplicate/case-variant rows'
-              : 'Synced ahead email-scoped local progress',
-            remoteSynced: true,
+        const verified = await upsertAndVerifyTraineeProgressRow(
+          sb,
+          email,
+          payload,
+          activeTs,
+          modules
+        );
+        if (!verified.ok) {
+          return {
+            ok: false,
+            state: merged,
+            uploadedFromDevice: false,
+            error: verified.error,
           };
+        }
 
-          const verified = await upsertAndVerifyTraineeProgressRow(
-            sb,
-            email,
-            payload,
-            activeTs,
-            modules
-          );
-          if (!verified.ok) {
-            console.error('[ProgressSync] loadUserStateRemote upsert failed:', verified.error);
-            return { ok: false, state: merged, error: verified.error };
-          }
+        this.clearOutboxState(email);
+        legacyKeysFound.forEach((lk) => {
           try {
-            localStorage.setItem(getLegacyMergedKey(email), '1');
+            localStorage.removeItem(lk);
           } catch {
             // Ignore
           }
-          this.saveUserState(email, verified.verifiedState);
-          logProgressSync(email, 'hydrate+merge-upsert', verified.verifiedState, 'supabase-verified', modules);
-          return { ok: true, state: verified.verifiedState };
+        });
+        try {
+          localStorage.setItem(getLegacyMergedKey(email), '1');
+        } catch {
+          // Ignore
         }
+        this.saveUserState(email, verified.verifiedState);
+        logProgressSync(
+          email,
+          'device-sync+upload',
+          verified.verifiedState,
+          'supabase-verified',
+          modules
+        );
+        return {
+          ok: true,
+          state: verified.verifiedState,
+          uploadedFromDevice: true,
+        };
       }
 
       try {
@@ -1466,19 +1725,144 @@ export const storageService = {
       } catch {
         // Ignore
       }
-      // Refresh local cache cleanly from authoritative Supabase state
       this.saveUserState(email, remoteState);
-      logProgressSync(email, 'hydrate', remoteState, 'supabase', modules);
-      return { ok: true, state: remoteState };
+      logProgressSync(email, 'device-sync', remoteState, 'supabase', modules);
+      return { ok: true, state: remoteState, uploadedFromDevice: false };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to load remote progress.';
-      console.error('[ProgressSync] loadUserStateRemote exception:', err);
+      const msg = err instanceof Error ? err.message : 'Unable to sync device progress.';
+      console.error('[ProgressSync] syncDeviceProgressToSupabase exception:', err);
       return {
         ok: false,
-        state: this.loadUserState(email),
+        state: combinedDeviceState || this.loadUserState(email),
+        uploadedFromDevice: false,
         error: msg,
       };
     }
+  },
+
+  readOutboxEntry(emailInput: string): OutboxRecord | null {
+    const email = normalizeEmail(emailInput);
+    if (!email || email === 'trainer-preview@guzogo.com') return null;
+    try {
+      const raw = localStorage.getItem(getOutboxStorageKey(email));
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as OutboxRecord;
+      if (!parsed || normalizeEmail(parsed.userEmail) !== email || !parsed.state) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  },
+
+  hasPendingOutbox(emailInput: string): boolean {
+    return Boolean(this.readOutboxEntry(emailInput));
+  },
+
+  enqueueOutboxState(emailInput: string, state: LearnerState, reason = 'Pending cloud sync'): void {
+    const email = normalizeEmail(emailInput);
+    if (!email || email === 'trainer-preview@guzogo.com') return;
+    if (normalizeEmail(state.userEmail) !== email) return;
+    try {
+      const record: OutboxRecord = {
+        userEmail: email,
+        state: compactLearnerStateForRemote({ ...state, userEmail: email }),
+        reason,
+        queuedAt: new Date().toISOString(),
+      };
+      localStorage.setItem(getOutboxStorageKey(email), JSON.stringify(record));
+    } catch {
+      // Ignore storage quota issues
+    }
+  },
+
+  clearOutboxState(emailInput: string): void {
+    const email = normalizeEmail(emailInput);
+    if (!email) return;
+    try {
+      localStorage.removeItem(getOutboxStorageKey(email));
+    } catch {
+      // Ignore
+    }
+  },
+
+  async flushOutboxRemote(
+    emailInput: string,
+    modules: CourseModule[] = COURSE_MODULES,
+    options?: { keepalive?: boolean }
+  ): Promise<{ ok: boolean; flushed: boolean; state?: LearnerState; error?: string }> {
+    const email = normalizeEmail(emailInput);
+    const outbox = this.readOutboxEntry(email);
+    if (!outbox) {
+      return { ok: true, flushed: false };
+    }
+
+    if (options?.keepalive) {
+      const creds = getSupabaseCredentials();
+      if (!creds) return { ok: false, flushed: false, error: 'Supabase not configured.' };
+      try {
+        const compactPayload = compactLearnerStateForRemote({
+          ...outbox.state,
+          userEmail: email,
+          lastMutationReason: outbox.reason,
+          remoteSynced: true,
+        });
+        const activeTs = hasGenuineTraineeActivity(compactPayload)
+          ? compactPayload.lastActiveAt || new Date().toISOString()
+          : null;
+        void fetch(`${creds.url}/rest/v1/trainee_progress?on_conflict=user_email`, {
+          method: 'POST',
+          headers: {
+            apikey: creds.anonKey,
+            Authorization: `Bearer ${creds.anonKey}`,
+            'Content-Type': 'application/json',
+            Prefer: 'resolution=merge-duplicates,return=minimal',
+          },
+          body: JSON.stringify([
+            {
+              user_email: email,
+              progress_json: compactPayload,
+              last_active_at: activeTs,
+            },
+          ]),
+          keepalive: true,
+        });
+        return { ok: true, flushed: true };
+      } catch (err) {
+        return {
+          ok: false,
+          flushed: false,
+          error: err instanceof Error ? err.message : 'Keepalive flush error.',
+        };
+      }
+    }
+
+    const res = await this.saveUserStateRemote(email, outbox.state, {
+      reason: outbox.reason,
+      modules,
+    });
+    if (res.ok) {
+      this.clearOutboxState(email);
+      return { ok: true, flushed: true, state: res.state };
+    }
+    return { ok: false, flushed: false, error: res.error };
+  },
+
+  /**
+   * Loads a single trainee's progress from Supabase (merging any duplicate case-variant rows),
+   * scanning email-scoped device keys and never overwriting a further-ahead Supabase row.
+   */
+  async loadUserStateRemote(
+    emailInput: string,
+    modules: CourseModule[] = COURSE_MODULES
+  ): Promise<{ ok: boolean; state: LearnerState; error?: string }> {
+    const res = await this.syncDeviceProgressToSupabase(emailInput, modules);
+    return {
+      ok: res.ok,
+      state: res.state,
+      error: res.error,
+    };
   },
 
   /**
@@ -1632,14 +2016,20 @@ export const storageService = {
   },
 
   /**
-   * Monotonic additive-only save + `.select('*').single()` DB verification.
-   * Never drops passed pages, quiz attempts, or usedQuestionIds from existing remote state.
+   * Monotonic additive-only save + lightweight `.select('user_email, updated_at, last_active_at').single()` verification.
+   * On network drop / timeout, queues into email-scoped outbox (`guzogo_academy:outbox:<email>`).
    */
   async saveUserStateRemote(
     emailInput: string,
     state: LearnerState,
-    options?: { reason?: string; modules?: CourseModule[] }
-  ): Promise<{ ok: boolean; state?: LearnerState; error?: string; lastActiveAt?: string }> {
+    options?: { reason?: string; modules?: CourseModule[]; queueOfflineOnFailure?: boolean }
+  ): Promise<{
+    ok: boolean;
+    state?: LearnerState;
+    error?: string;
+    lastActiveAt?: string;
+    queuedOffline?: boolean;
+  }> {
     const modules = options?.modules || COURSE_MODULES;
     const normalizedEmail = normalizeEmail(emailInput);
     if (!normalizedEmail || normalizedEmail === 'trainer-preview@guzogo.com') {
@@ -1671,7 +2061,7 @@ export const storageService = {
       const activeTimestamp = active ? new Date().toISOString() : undefined;
       const computed = computeTraineeProgressMetrics(state, modules);
       const localPayload: LearnerState = {
-        ...cloneValue(state),
+        ...compactLearnerStateForRemote(state),
         userEmail: normalizedEmail,
         activeModuleId: computed.currentModuleId,
         activePageId: computed.currentPageId,
@@ -1686,10 +2076,24 @@ export const storageService = {
 
     try {
       // Pre-read latest remote state so concurrent/stale snapshots never overwrite further-ahead data
-      const remoteFetch = await fetchMatchingProgressRowsRemote(sb, normalizedEmail);
+      const remoteFetch = await withTimeout(
+        fetchMatchingProgressRowsRemote(sb, normalizedEmail),
+        SAVE_TIMEOUT_MS,
+        'Timed out reading current cloud progress.'
+      );
       if (!remoteFetch.ok) {
         const errMsg = `Pre-save sync read failed: ${remoteFetch.error || 'Unknown error'}`;
         console.error(`[ProgressSync] ${errMsg}`);
+        if (options?.queueOfflineOnFailure !== false) {
+          this.enqueueOutboxState(normalizedEmail, state, options?.reason || 'Queued offline');
+          this.saveUserState(normalizedEmail, { ...state, remoteSynced: false });
+          return {
+            ok: false,
+            state,
+            error: errMsg,
+            queuedOffline: true,
+          };
+        }
         return { ok: false, error: errMsg };
       }
 
@@ -1732,9 +2136,20 @@ export const storageService = {
         modules
       );
       if (!verified.ok) {
+        if (options?.queueOfflineOnFailure !== false) {
+          this.enqueueOutboxState(normalizedEmail, targetPayload, targetPayload.lastMutationReason);
+          this.saveUserState(normalizedEmail, { ...targetPayload, remoteSynced: false });
+          return {
+            ok: false,
+            state: targetPayload,
+            error: verified.error,
+            queuedOffline: true,
+          };
+        }
         return { ok: false, error: verified.error };
       }
 
+      this.clearOutboxState(normalizedEmail);
       this.saveUserState(normalizedEmail, verified.verifiedState);
       logProgressSync(
         normalizedEmail,
@@ -1747,10 +2162,16 @@ export const storageService = {
         ok: true,
         state: verified.verifiedState,
         lastActiveAt: verified.verifiedState.lastActiveAt,
+        queuedOffline: false,
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Network error syncing progress.';
       console.error('[ProgressSync] saveUserStateRemote exception:', err);
+      if (options?.queueOfflineOnFailure !== false) {
+        this.enqueueOutboxState(normalizedEmail, state, options?.reason || 'Queued offline');
+        this.saveUserState(normalizedEmail, { ...state, remoteSynced: false });
+        return { ok: false, state, error: msg, queuedOffline: true };
+      }
       return { ok: false, error: msg };
     }
   },
@@ -1986,13 +2407,148 @@ export const storageService = {
   },
 
   /**
-   * Subscribes Trainer Workspace to live Postgres changes on `trainee_progress` and `users`,
-   * exposing `payload.new.user_email` / `payload.old.user_email` so the matching row refreshes accurately.
+   * Trainer-only `Sync / Set Current Position` action:
+   * Unlocks a trainee through exact prerequisite pages (e.g. M5·P2 = M1–M4 + M5·P1) with
+   * metadata flag `source: 'trainer_position_sync'` and ZERO fabricated quiz attempt scores.
+   * Any page that already has real quiz attempts clears its position-sync marker automatically.
    */
-  subscribeToCohortRealtime(
-    onProgressEvent: (changedEmail: string | null) => void,
-    onUserEvent?: (changedEmail: string | null) => void
-  ): () => void {
+  async applyTrainerPositionSyncRemote(
+    emailInput: string,
+    targetCompletedPageIds: string[],
+    reason: string,
+    modules: CourseModule[] = COURSE_MODULES
+  ): Promise<{ ok: true; state: LearnerState } | { ok: false; message: string }> {
+    const cleanReason = reason.trim() || 'Synced current trainee position';
+    const normalizedEmail = normalizeEmail(emailInput);
+    const dirMeta = this.findUserByEmail(normalizedEmail);
+    const sb = getSupabaseClient();
+
+    try {
+      let baseState: LearnerState;
+      if (sb) {
+        const fetchRes = await fetchMatchingProgressRowsRemote(sb, normalizedEmail);
+        if (!fetchRes.ok) {
+          return { ok: false, message: fetchRes.error || 'Failed to read current trainee state.' };
+        }
+        baseState = mergeRowsListIntoState(
+          normalizedEmail,
+          dirMeta,
+          fetchRes.rows,
+          modules
+        ).state;
+      } else {
+        baseState = this.loadUserState(normalizedEmail);
+      }
+
+      const validPageIds = new Set(modules.flatMap((m) => m.pages.map((p) => p.id)));
+      const cleanSelected = Array.from(
+        new Set(targetCompletedPageIds.filter((id) => validPageIds.has(id)))
+      );
+
+      // Preserve any pages where trainee already submitted real quiz attempts
+      const realPassedPageIds = Object.entries(baseState.lessonProgress || {})
+        .filter(([, lp]) => lp?.passed && (lp?.attempts?.length || 0) > 0)
+        .map(([pid]) => pid);
+
+      const mergedCompleted = Array.from(
+        new Set([...(baseState.completedPageIds || []), ...cleanSelected, ...realPassedPageIds])
+      );
+
+      // Only mark pages lacking real quiz attempts as awaiting device quiz log
+      const positionSyncPageIds = Array.from(
+        new Set([
+          ...(baseState.trainerPositionSyncPageIds || []),
+          ...cleanSelected,
+        ])
+      ).filter((pid) => (baseState.lessonProgress?.[pid]?.attempts?.length || 0) === 0);
+
+      const nowIso = new Date().toISOString();
+      const nextState: LearnerState = {
+        ...cloneValue(baseState),
+        userEmail: normalizedEmail,
+        completedPageIds: mergedCompleted,
+        trainerPositionSyncPageIds: positionSyncPageIds,
+        positionSyncMeta: {
+          source: 'trainer_position_sync',
+          syncedAt: nowIso,
+          note: cleanReason,
+        },
+        lastMutationReason: cleanReason,
+        lastActiveAt: nowIso,
+        remoteSynced: Boolean(sb),
+      };
+
+      const computed = computeTraineeProgressMetrics(nextState, modules);
+      nextState.activeModuleId = computed.currentModuleId;
+      nextState.activePageId = computed.currentPageId;
+
+      if (!sb) {
+        this.saveUserState(normalizedEmail, nextState);
+        return { ok: true, state: nextState };
+      }
+
+      const verified = await upsertAndVerifyTraineeProgressRow(
+        sb,
+        normalizedEmail,
+        nextState,
+        nextState.lastActiveAt || null,
+        modules
+      );
+      if (!verified.ok) {
+        return { ok: false, message: verified.error };
+      }
+      this.saveUserState(normalizedEmail, verified.verifiedState);
+      logProgressSync(
+        normalizedEmail,
+        'trainer-position-sync',
+        verified.verifiedState,
+        'supabase-verified',
+        modules
+      );
+      return { ok: true, state: verified.verifiedState };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Position sync write failed.';
+      console.error('[ProgressSync] applyTrainerPositionSyncRemote exception:', err);
+      return { ok: false, message: msg };
+    }
+  },
+
+  parseRealtimeProgressRow(
+    rawRow: unknown,
+    usersList: ManagedUser[] = [],
+    modules: CourseModule[] = COURSE_MODULES
+  ): { email: string; state: LearnerState } | null {
+    const row = rawRow as DbProgressRow | null;
+    if (!row?.user_email) return null;
+    const email = normalizeEmail(row.user_email);
+    if (!email) return null;
+    const userMeta =
+      usersList.find((u) => normalizeEmail(u.email) === email) || this.findUserByEmail(email);
+    const state = rowToLearnerState(email, userMeta, row);
+    const computed = computeTraineeProgressMetrics(state, modules);
+    state.activeModuleId = computed.currentModuleId;
+    state.activePageId = computed.currentPageId;
+    state.remoteSynced = true;
+    return { email, state };
+  },
+
+  parseRealtimeUserRow(rawRow: unknown): ManagedUser | null {
+    const row = rawRow as DbUserRow | null;
+    if (!row?.email) return null;
+    return mapDbRowToManagedUser(row);
+  },
+
+  /**
+   * Singleton-friendly Realtime subscription emitting structured row patches
+   * (`INSERT`, `UPDATE`, `DELETE`) for `trainee_progress` and `users` so Trainer views
+   * patch single rows in memory without re-fetching the entire cohort.
+   */
+  subscribeToCohortRealtimePatches(handlers: {
+    onProgressUpsert: (rawRow: unknown, email: string) => void;
+    onProgressDelete: (email: string) => void;
+    onUserUpsert: (rawRow: unknown, email: string) => void;
+    onUserDelete: (email: string) => void;
+  }): () => void {
     const sb = getSupabaseClient();
     if (!sb) return () => {};
 
@@ -2002,23 +2558,33 @@ export const storageService = {
         'postgres_changes',
         { event: '*', schema: 'public', table: 'trainee_progress' },
         (payload) => {
+          const eventType = payload.eventType;
           const newRec = payload.new as { user_email?: string } | null;
           const oldRec = payload.old as { user_email?: string } | null;
-          const rawEmail = newRec?.user_email || oldRec?.user_email || null;
-          onProgressEvent(rawEmail ? normalizeEmail(rawEmail) : null);
+          const rawEmail = newRec?.user_email || oldRec?.user_email || '';
+          const email = normalizeEmail(rawEmail);
+          if (!email) return;
+          if (eventType === 'DELETE') {
+            handlers.onProgressDelete(email);
+          } else if (newRec) {
+            handlers.onProgressUpsert(newRec, email);
+          }
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'users' },
         (payload) => {
+          const eventType = payload.eventType;
           const newRec = payload.new as { email?: string } | null;
           const oldRec = payload.old as { email?: string } | null;
-          const rawEmail = newRec?.email || oldRec?.email || null;
-          if (onUserEvent) {
-            onUserEvent(rawEmail ? normalizeEmail(rawEmail) : null);
-          } else {
-            onProgressEvent(null);
+          const rawEmail = newRec?.email || oldRec?.email || '';
+          const email = normalizeEmail(rawEmail);
+          if (!email) return;
+          if (eventType === 'DELETE') {
+            handlers.onUserDelete(email);
+          } else if (newRec) {
+            handlers.onUserUpsert(newRec, email);
           }
         }
       )
@@ -2027,6 +2593,23 @@ export const storageService = {
     return () => {
       void sb.removeChannel(channel);
     };
+  },
+
+  /**
+   * Backward-compatible wrapper kept for any callers listening for changed email strings.
+   */
+  subscribeToCohortRealtime(
+    onProgressEvent: (changedEmail: string | null) => void,
+    onUserEvent?: (changedEmail: string | null) => void
+  ): () => void {
+    return this.subscribeToCohortRealtimePatches({
+      onProgressUpsert: (_row, email) => onProgressEvent(email),
+      onProgressDelete: (email) => onProgressEvent(email),
+      onUserUpsert: (_row, email) =>
+        onUserEvent ? onUserEvent(email) : onProgressEvent(null),
+      onUserDelete: (email) =>
+        onUserEvent ? onUserEvent(email) : onProgressEvent(null),
+    });
   },
 
   // ---------------- Shared Trainer Admin Store ----------------
@@ -2072,9 +2655,38 @@ export const storageService = {
     if (!sb) return localAdmin;
 
     try {
+      // Lightweight version check first so trainees don't re-download multi-MB CMS bundles unnecessarily
+      const versionProbe = await sb
+        .from('course_overrides')
+        .select('updated_at')
+        .eq('id', CMS_OVERRIDE_ROW_ID)
+        .maybeSingle();
+
+      if (versionProbe.error) {
+        console.error('[GuzoGo Storage] loadAdminStateRemote version check error:', versionProbe.error);
+        return localAdmin;
+      }
+      if (!versionProbe.data) {
+        return localAdmin;
+      }
+
+      const remoteUpdatedAt = String((versionProbe.data as { updated_at?: string }).updated_at || '');
+      let cachedVersion = '';
+      let hasCachedAdmin = false;
+      try {
+        cachedVersion = localStorage.getItem(CMS_VERSION_KEY) || '';
+        hasCachedAdmin = Boolean(localStorage.getItem(ADMIN_STORAGE_KEY));
+      } catch {
+        cachedVersion = '';
+      }
+
+      if (remoteUpdatedAt && cachedVersion === remoteUpdatedAt && hasCachedAdmin) {
+        return localAdmin;
+      }
+
       const { data, error } = await sb
         .from('course_overrides')
-        .select('payload_json')
+        .select('payload_json, updated_at')
         .eq('id', CMS_OVERRIDE_ROW_ID)
         .maybeSingle();
 
@@ -2103,6 +2715,14 @@ export const storageService = {
         videoOverrides: parsed.videoOverrides || undefined,
       };
       this.saveAdminState(merged);
+      const nextVer = String((data as { updated_at?: string }).updated_at || remoteUpdatedAt || '');
+      if (nextVer) {
+        try {
+          localStorage.setItem(CMS_VERSION_KEY, nextVer);
+        } catch {
+          // Ignore
+        }
+      }
       return merged;
     } catch (err) {
       console.error('[GuzoGo Storage] loadAdminStateRemote exception:', err);
@@ -2118,18 +2738,30 @@ export const storageService = {
     if (!sb) return { ok: true };
 
     try {
-      const { error } = await sb.from('course_overrides').upsert(
-        {
-          id: CMS_OVERRIDE_ROW_ID,
-          content_type: 'cms_bundle',
-          target_id: 'all',
-          payload_json: adminState,
-        },
-        { onConflict: 'id' }
-      );
+      const { data, error } = await sb
+        .from('course_overrides')
+        .upsert(
+          {
+            id: CMS_OVERRIDE_ROW_ID,
+            content_type: 'cms_bundle',
+            target_id: 'all',
+            payload_json: adminState,
+          },
+          { onConflict: 'id' }
+        )
+        .select('updated_at')
+        .single();
       if (error) {
         console.error('[GuzoGo Storage] saveAdminStateRemote error:', error);
         return { ok: false, error: error.message };
+      }
+      const nextVer = String((data as { updated_at?: string } | null)?.updated_at || '');
+      if (nextVer) {
+        try {
+          localStorage.setItem(CMS_VERSION_KEY, nextVer);
+        } catch {
+          // Ignore
+        }
       }
       return { ok: true };
     } catch (err) {

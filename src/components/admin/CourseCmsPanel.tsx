@@ -29,8 +29,8 @@ import {
   deepClone,
   extractEditableBlocksFromPage,
   extractYouTubeVideoId,
-  readImageFileAsDataUrl,
   resolvePageHeroMedia,
+  uploadCourseImageAsset,
 } from '../../services/cmsHelpers';
 import {
   CourseModule,
@@ -426,8 +426,8 @@ export const CourseCmsPanel: React.FC = () => {
     onResult: (dataUrl: string) => void
   ) => {
     if (!file) return;
-    const dataUrl = await readImageFileAsDataUrl(file);
-    onResult(dataUrl);
+    const urlOrDataUrl = await uploadCourseImageAsset(file);
+    onResult(urlOrDataUrl);
   };
 
   if (!activeModule || !activePage) return null;

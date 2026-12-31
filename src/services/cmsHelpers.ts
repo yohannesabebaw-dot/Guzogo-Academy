@@ -1,3 +1,4 @@
+import { getSupabaseClient } from '../lib/supabase';
 import { MEDIA_ASSETS } from '../data/media';
 import { COURSE_MODULES } from '../data/modules';
 import { QUESTION_BANKS } from '../data/questions';
@@ -175,4 +176,72 @@ export async function readImageFileAsDataUrl(file: File): Promise<string> {
     img.onerror = () => resolve(rawUrl);
     img.src = rawUrl;
   });
+}
+
+async function downscaleImageToBlob(file: File): Promise<{ blob: Blob; contentType: string; ext: string }> {
+  if (file.type === 'image/svg+xml' || file.size <= 220 * 1024) {
+    const ext = file.name.split('.').pop()?.toLowerCase() || (file.type === 'image/svg+xml' ? 'svg' : 'png');
+    return { blob: file, contentType: file.type || 'image/png', ext };
+  }
+
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxWidth = 1400;
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve({ blob: file, contentType: file.type || 'image/jpeg', ext: 'jpg' });
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        canvas.toBlob(
+          (blob) => {
+            if (blob) {
+              resolve({ blob, contentType: 'image/jpeg', ext: 'jpg' });
+            } else {
+              resolve({ blob: file, contentType: file.type || 'image/jpeg', ext: 'jpg' });
+            }
+          },
+          'image/jpeg',
+          0.85
+        );
+      };
+      img.onerror = () => resolve({ blob: file, contentType: file.type || 'image/jpeg', ext: 'jpg' });
+      img.src = String(reader.result || '');
+    };
+    reader.onerror = () => resolve({ blob: file, contentType: file.type || 'image/jpeg', ext: 'jpg' });
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function uploadCourseImageAsset(file: File): Promise<string> {
+  const sb = getSupabaseClient();
+  if (sb) {
+    try {
+      const { blob, contentType, ext } = await downscaleImageToBlob(file);
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 48);
+      const path = `uploads/${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${safeName}.${ext}`;
+      const { data, error } = await sb.storage
+        .from('course-media')
+        .upload(path, blob, { upsert: false, contentType });
+
+      if (!error && data?.path) {
+        const { data: pub } = sb.storage.from('course-media').getPublicUrl(data.path);
+        if (pub?.publicUrl) {
+          return pub.publicUrl;
+        }
+      } else if (error) {
+        console.warn('[CMS Image] Supabase Storage upload unavailable, falling back to data URL:', error.message);
+      }
+    } catch (err) {
+      console.warn('[CMS Image] Storage upload error, falling back to data URL:', err);
+    }
+  }
+  return readImageFileAsDataUrl(file);
 }

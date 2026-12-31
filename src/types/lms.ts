@@ -148,18 +148,32 @@ export interface DrawnQuestionSnapshot {
   category: QuestionCategory;
 }
 
+export interface CompactAttemptAnswer {
+  questionId: string;
+  selectedOptionIndex: number;
+  optionOrder?: [number, number, number, number];
+  isCorrect: boolean;
+}
+
 export interface PageQuizAttempt {
+  attemptId?: string;
   attemptNumber: number;
   round: number;
+  lessonId?: string;
   pageId: string;
-  questions: DrawnQuestionSnapshot[];
+  /** Compact attempt records stored in Supabase; questions resolved client-side from /src/data/questions/ */
+  answers?: CompactAttemptAnswer[];
+  /** Legacy fallback for older full-object attempts already stored in Supabase */
+  questions?: DrawnQuestionSnapshot[];
   selectedIndices: number[];
   scoreCount: number;
   totalCount: number;
+  score?: number;
   pct: number;
   passed: boolean;
   requiredPct: number;
   attemptedAt: string;
+  submittedAt?: string;
   missedQuestionIds: string[];
 }
 
@@ -402,6 +416,12 @@ export interface LearnerState {
   activeModuleId: string;
   activePageId: string;
   trainerRecoveredPageIds?: string[];
+  trainerPositionSyncPageIds?: string[];
+  positionSyncMeta?: {
+    source: 'trainer_position_sync';
+    syncedAt: string;
+    note?: string;
+  };
   lastActiveAt?: string;
   lastMutationReason?: string;
   remoteSynced?: boolean;

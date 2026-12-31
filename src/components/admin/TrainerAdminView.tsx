@@ -9,6 +9,7 @@ import {
   Clock,
   Cloud,
   CloudOff,
+  Compass,
   Database,
   Edit3,
   Eye,
@@ -122,6 +123,7 @@ export const TrainerAdminView: React.FC = () => {
     fetchTraineeHistory,
     restoreTraineeSnapshot,
     applyTrainerManualRecovery,
+    applyTrainerPositionSync,
     liveModules,
     liveQuestionBanks,
   } = useLms();
@@ -197,9 +199,9 @@ export const TrainerAdminView: React.FC = () => {
   const [resetConfirmTarget, setResetConfirmTarget] = useState<ManagedUser | null>(null);
   const [isResettingSingle, setIsResettingSingle] = useState(false);
 
-  // Adjust / Restore Progress state inside Inspect drawer
+  // Adjust / Restore Progress & Sync Current Position state inside Inspect drawer
   const [recoveryOpen, setRecoveryOpen] = useState(false);
-  const [recoveryTab, setRecoveryTab] = useState<'snapshots' | 'manual'>('snapshots');
+  const [recoveryTab, setRecoveryTab] = useState<'snapshots' | 'manual' | 'position'>('snapshots');
   const [historyEntries, setHistoryEntries] = useState<TraineeProgressHistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -210,10 +212,37 @@ export const TrainerAdminView: React.FC = () => {
   const [manualReason, setManualReason] = useState('');
   const [manualConfirmOpen, setManualConfirmOpen] = useState(false);
   const [isApplyingManual, setIsApplyingManual] = useState(false);
+  const [positionTargetPageId, setPositionTargetPageId] = useState<string>('m1-p1');
+  const [positionReason, setPositionReason] = useState<string>(
+    'Trainer position sync — awaiting full quiz log from trainee device'
+  );
+  const [positionConfirmOpen, setPositionConfirmOpen] = useState(false);
+  const [isApplyingPosition, setIsApplyingPosition] = useState(false);
   const [recoveryFeedback, setRecoveryFeedback] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
+
+  const orderedCurriculumPages = useMemo(
+    () =>
+      liveModules.flatMap((m) =>
+        m.pages.map((p) => ({
+          id: p.id,
+          moduleId: m.id,
+          moduleNumber: m.number,
+          pageNumber: p.pageNumber,
+          title: p.title,
+          label: `M${m.number} · Page ${p.pageNumber} — ${p.title}`,
+        }))
+      ),
+    [liveModules]
+  );
+
+  const getPrerequisitePageIdsForTarget = (targetPageId: string): string[] => {
+    const idx = orderedCurriculumPages.findIndex((p) => p.id === targetPageId);
+    if (idx <= 0) return [];
+    return orderedCurriculumPages.slice(0, idx).map((p) => p.id);
+  };
 
   const loadDrawerHistory = async (emailInput: string) => {
     setHistoryLoading(true);
@@ -234,7 +263,10 @@ export const TrainerAdminView: React.FC = () => {
     setRecoveryFeedback(null);
     setManualReason('');
     const current = progressMap.get(clean) || createDefaultLearnerState(clean);
+    const currentMetrics = computeTraineeProgressMetrics(current, liveModules);
     setManualSelectedPageIds([...(current.completedPageIds || [])]);
+    setPositionTargetPageId(currentMetrics.currentPageId || 'm1-p1');
+    setPositionReason('Trainer position sync — awaiting full quiz log from trainee device');
     void loadSingleTraineeForInspect(clean);
     void loadDrawerHistory(clean);
   };
@@ -1457,9 +1489,30 @@ export const TrainerAdminView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  setRecoveryTab('position');
+                  setRecoveryOpen(true);
+                  const currentMetrics = computeTraineeProgressMetrics(drawerTrainee, liveModules);
+                  const cleanEmail = normalizeEmail(drawerUser.email);
+                  if (cleanEmail === 'kalkidanfelekeki@gmail.com' && currentMetrics.passedCount < 22) {
+                    setPositionTargetPageId('m5-p2');
+                  } else if (cleanEmail === 'abelataklti9@gmail.com' && currentMetrics.passedCount < 18) {
+                    setPositionTargetPageId('m4-p2');
+                  } else {
+                    setPositionTargetPageId(currentMetrics.currentPageId || 'm1-p1');
+                  }
+                }}
+                className="px-4 py-3 rounded-xl bg-brand-yellow text-brand-blue text-sm font-bold hover:brightness-95 inline-flex items-center gap-2 min-h-[46px]"
+              >
+                <Compass className="w-4 h-4" />
+                <span>Sync / Set Current Position</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
                   const nextOpen = !recoveryOpen;
                   setRecoveryOpen(nextOpen);
                   if (nextOpen) {
+                    if (recoveryTab === 'position') setRecoveryTab('snapshots');
                     setManualSelectedPageIds([...(drawerTrainee.completedPageIds || [])]);
                     void loadDrawerHistory(drawerUser.email);
                   }
@@ -1538,10 +1591,113 @@ export const TrainerAdminView: React.FC = () => {
                     >
                       Manual Page Recovery
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => setRecoveryTab('position')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                        recoveryTab === 'position'
+                          ? 'bg-brand-blue text-white'
+                          : 'text-brand-muted hover:text-brand-blue'
+                      }`}
+                    >
+                      Sync Current Position
+                    </button>
                   </div>
                 </div>
 
-                {recoveryTab === 'snapshots' ? (
+                {recoveryTab === 'position' ? (
+                  <div className="space-y-4">
+                    <div className="rounded-xl bg-brand-blue-tint border border-brand-border p-3.5 text-xs text-brand-blue space-y-1">
+                      <div className="font-bold">
+                        Safe Position Alignment (Zero Fabricated Quiz Scores)
+                      </div>
+                      <p className="text-brand-muted leading-relaxed">
+                        Unlocks prerequisite modules/pages up to the trainee&apos;s current active step with metadata flag{' '}
+                        <span className="font-mono text-brand-blue">source: &apos;trainer_position_sync&apos;</span>. Existing real quiz attempts are preserved untouched, and pages without attempts show{' '}
+                        <strong>Awaiting full quiz log from trainee device</strong> until the trainee opens the app on their device.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPositionTargetPageId('m5-p2');
+                          setPositionReason(
+                            'Aligned Kalkidan to M5 · Page 2 (M1–M4 + M5·P1) — awaiting full quiz log from trainee device'
+                          );
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-brand-border bg-brand-yellow-soft text-xs font-bold text-brand-blue hover:bg-brand-yellow"
+                      >
+                        Preset: Unlock through M5 · Page 2 (22/42 · 52%)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPositionTargetPageId('m4-p2');
+                          setPositionReason(
+                            'Aligned Abel to M4 · Page 2 (M1–M3 + M4·P1) — preserving existing quiz attempts; awaiting full quiz log from trainee device'
+                          );
+                        }}
+                        className="px-3 py-1.5 rounded-lg border border-brand-border bg-brand-blue-tint text-xs font-bold text-brand-blue hover:bg-brand-yellow"
+                      >
+                        Preset: Unlock through M4 · Page 2 (18/42 · 43%)
+                      </button>
+                    </div>
+
+                    <div className="grid sm:grid-cols-2 gap-4">
+                      <RadioDropdown
+                        label="Target Active Step (Trainee Resumes Here)"
+                        value={positionTargetPageId}
+                        onChange={(val) => setPositionTargetPageId(val)}
+                        options={orderedCurriculumPages.map((p) => ({
+                          value: p.id,
+                          label: p.label,
+                        }))}
+                      />
+                      <div className="space-y-1.5">
+                        <label className="block text-xs font-bold uppercase text-brand-blue">
+                          Sync Audit Note
+                        </label>
+                        <input
+                          type="text"
+                          value={positionReason}
+                          onChange={(e) => setPositionReason(e.target.value)}
+                          placeholder="Reason for position sync"
+                          className="w-full px-3.5 py-2.5 rounded-xl border border-brand-border text-sm"
+                        />
+                      </div>
+                    </div>
+
+                    {(() => {
+                      const prereqIds = getPrerequisitePageIdsForTarget(positionTargetPageId);
+                      const targetMeta = orderedCurriculumPages.find(
+                        (p) => p.id === positionTargetPageId
+                      );
+                      const totalCount = orderedCurriculumPages.length || 42;
+                      const pct = Math.round((prereqIds.length / totalCount) * 100);
+                      return (
+                        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                          <span className="text-xs text-brand-muted">
+                            Target: <strong>{targetMeta?.label || positionTargetPageId}</strong> · Marks{' '}
+                            <strong>
+                              {prereqIds.length}/{totalCount} ({pct}%)
+                            </strong>{' '}
+                            prerequisite pages unlocked via <span className="font-mono">trainer_position_sync</span>.
+                          </span>
+                          <button
+                            type="button"
+                            disabled={prereqIds.length === 0 || !positionReason.trim()}
+                            onClick={() => setPositionConfirmOpen(true)}
+                            className="px-4 py-2.5 rounded-xl bg-brand-yellow text-brand-blue text-xs font-bold hover:brightness-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                          >
+                            Review &amp; Sync Position
+                          </button>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                ) : recoveryTab === 'snapshots' ? (
                   <div className="space-y-3">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-semibold text-brand-muted">
@@ -1733,6 +1889,17 @@ export const TrainerAdminView: React.FC = () => {
               const drawerRelAgo = formatRelativeAgo(drawerSum.lastActiveAt);
               return (
                 <div className="space-y-6">
+                  {drawerSum.awaitingQuizLogCount > 0 && (
+                    <div className="rounded-xl border border-brand-yellow bg-brand-yellow-soft px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-brand-blue">
+                      <span className="font-bold">
+                        Awaiting full quiz log from trainee device · {drawerSum.awaitingQuizLogCount} page
+                        {drawerSum.awaitingQuizLogCount === 1 ? '' : 's'} unlocked via trainer position sync
+                      </span>
+                      <span className="text-brand-muted">
+                        Real quiz scores auto-merge when trainee opens the LMS on their device.
+                      </span>
+                    </div>
+                  )}
                   <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     <div className="rounded-xl border border-brand-border bg-white p-4">
                       <div className="text-[11px] font-bold uppercase text-brand-muted">
@@ -1832,6 +1999,8 @@ export const TrainerAdminView: React.FC = () => {
                                         ? `Best: ${p.bestScorePct ?? 0}% · ${p.attemptsCount} attempt${
                                             p.attemptsCount === 1 ? '' : 's'
                                           }`
+                                        : p.awaitingDeviceQuizLog
+                                        ? 'Awaiting full quiz log from trainee device'
                                         : 'Best: — · 0 attempts'}
                                     </div>
                                   )}
@@ -2343,6 +2512,75 @@ export const TrainerAdminView: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* SYNC CURRENT POSITION CONFIRMATION MODAL */}
+      {positionConfirmOpen && drawerUser && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-brand-blue/45 backdrop-blur-[1px]">
+          {(() => {
+            const prereqIds = getPrerequisitePageIdsForTarget(positionTargetPageId);
+            const targetMeta = orderedCurriculumPages.find(
+              (p) => p.id === positionTargetPageId
+            );
+            const totalCount = orderedCurriculumPages.length || 42;
+            const pct = Math.round((prereqIds.length / totalCount) * 100);
+            return (
+              <div className="w-full max-w-md rounded-2xl bg-white border border-brand-border shadow-2xl p-6 space-y-4">
+                <h3 className="text-lg font-bold text-brand-blue">
+                  Sync Current Trainee Position?
+                </h3>
+                <p className="text-sm text-brand-muted leading-relaxed">
+                  This will align <strong>{drawerUser.fullName}</strong> (
+                  <span className="font-mono text-brand-blue">{normalizeEmail(drawerUser.email)}</span>
+                  ) to resume at <strong>{targetMeta?.label || positionTargetPageId}</strong> (
+                  <strong>
+                    {prereqIds.length}/{totalCount} · {pct}%
+                  </strong>
+                  ), preserving all real quiz attempts with zero fabricated scores.
+                </p>
+                <div className="rounded-xl bg-brand-blue-tint p-3 text-xs text-brand-blue">
+                  <strong>Note:</strong> {positionReason.trim()}
+                </div>
+                <div className="flex items-center justify-end gap-3 pt-2">
+                  <button
+                    type="button"
+                    disabled={isApplyingPosition}
+                    onClick={() => setPositionConfirmOpen(false)}
+                    className="px-4 py-2 rounded-xl border border-brand-border text-sm font-bold text-brand-blue"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isApplyingPosition}
+                    onClick={async () => {
+                      setIsApplyingPosition(true);
+                      const res = await applyTrainerPositionSync(
+                        normalizeEmail(drawerUser.email),
+                        prereqIds,
+                        positionReason.trim()
+                      );
+                      setIsApplyingPosition(false);
+                      setPositionConfirmOpen(false);
+                      setRecoveryFeedback({
+                        ok: res.ok,
+                        message: res.ok
+                          ? `Synced ${normalizeEmail(drawerUser.email)} to ${targetMeta?.label || positionTargetPageId} (${prereqIds.length}/${totalCount}, ${pct}%).`
+                          : res.message,
+                      });
+                      if (res.ok) {
+                        void loadDrawerHistory(drawerUser.email);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl bg-brand-yellow text-brand-blue text-sm font-bold hover:brightness-95 disabled:opacity-50"
+                  >
+                    {isApplyingPosition ? 'Syncing to Supabase...' : 'Confirm Position Sync'}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 

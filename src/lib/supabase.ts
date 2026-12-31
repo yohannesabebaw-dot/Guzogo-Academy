@@ -67,6 +67,14 @@ export function isSupabaseConfigured(): boolean {
   return getSupabaseConfigStatus().configured;
 }
 
+export function getSupabaseCredentials(): { url: string; anonKey: string } | null {
+  if (!isSupabaseConfigured()) return null;
+  return {
+    url: SUPABASE_URL,
+    anonKey: SUPABASE_ANON_KEY,
+  };
+}
+
 let cachedClient: SupabaseClient | null = null;
 let loggedMissingConfig = false;
 

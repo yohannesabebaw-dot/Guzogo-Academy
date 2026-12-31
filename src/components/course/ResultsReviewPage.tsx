@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -10,7 +10,7 @@ import {
   Video,
 } from 'lucide-react';
 import { useLms } from '../../context/LmsContext';
-import { getUnseenQuestionCount } from '../../services/quizEngine';
+import { getUnseenQuestionCount, resolveAttemptQuestions } from '../../services/quizEngine';
 import {
   CourseBridgeBanner,
   MilestoneCelebrationArt,
@@ -33,6 +33,11 @@ export const ResultsReviewPage: React.FC = () => {
   } = useLms();
 
   const [filter, setFilter] = useState<'all' | 'correct' | 'missed'>('all');
+  const [saveUiState, setSaveUiState] = useState<'idle' | 'saving' | 'saved'>('idle');
+
+  useEffect(() => {
+    setSaveUiState('idle');
+  }, [state.activePageId]);
 
   const mod = liveModules.find((m) => m.id === state.activeModuleId) || liveModules[0];
   const page = mod.pages.find((p) => p.id === state.activePageId) || mod.pages[0];
@@ -86,7 +91,7 @@ export const ResultsReviewPage: React.FC = () => {
     );
   }
 
-  const questions = attempt.questions;
+  const questions = resolveAttemptQuestions(attempt, bank);
   const missedCount = attempt.totalCount - attempt.scoreCount;
   const signOffReq = page.quiz.requireTrainerPlatformSignOff;
   const signOffPending =
@@ -94,18 +99,22 @@ export const ResultsReviewPage: React.FC = () => {
 
   const filteredQuestions = useMemo(() => {
     return questions
-      .map((q, idx) => ({
-        q,
-        idx,
-        chosenIndex: attempt.selectedIndices[idx],
-        isCorrect: attempt.selectedIndices[idx] === q.shuffledCorrectIndex,
-      }))
+      .map((q, idx) => {
+        const chosenIndex =
+          attempt.answers?.[idx]?.selectedOptionIndex ?? attempt.selectedIndices[idx];
+        return {
+          q,
+          idx,
+          chosenIndex,
+          isCorrect: chosenIndex === q.shuffledCorrectIndex,
+        };
+      })
       .filter((item) => {
         if (filter === 'correct') return item.isCorrect;
         if (filter === 'missed') return !item.isCorrect;
         return true;
       });
-  }, [questions, attempt.selectedIndices, filter]);
+  }, [questions, attempt.answers, attempt.selectedIndices, filter]);
 
   const pageIdx = mod.pages.findIndex((p) => p.id === page.id);
   const isLastPageOfModule = pageIdx === mod.pages.length - 1;
@@ -345,22 +354,30 @@ export const ResultsReviewPage: React.FC = () => {
             </button>
             <button
               type="button"
-              disabled={Boolean(signOffPending)}
-              onClick={() => advanceFromResults(mod.id, page.id)}
+              disabled={Boolean(signOffPending) || saveUiState === 'saving'}
+              onClick={async () => {
+                setSaveUiState('saving');
+                const ok = await advanceFromResults(mod.id, page.id);
+                setSaveUiState(ok ? 'saved' : 'idle');
+              }}
               className={`px-7 py-3.5 rounded-xl text-[16px] font-bold inline-flex items-center gap-2 min-h-[50px] ${
-                signOffPending
+                signOffPending || saveUiState === 'saving'
                   ? 'bg-[#F2F2F7] text-[#8E8DA8] border border-brand-border cursor-not-allowed'
                   : 'bg-brand-yellow text-brand-blue hover:brightness-95 shadow-sm'
               }`}
             >
               <span>
-                {isLastPageOfModule
+                {saveUiState === 'saving'
+                  ? 'Saving to cloud...'
+                  : saveUiState === 'saved'
+                  ? 'Saved ✓'
+                  : isLastPageOfModule
                   ? mod.number < 9
-                    ? `Continue to Module ${mod.number + 1} →`
-                    : 'Open Final Certification →'
-                  : 'Continue to Next Page →'}
+                    ? `Save & Go to Module ${mod.number + 1} →`
+                    : 'Save & Open Final Certification →'
+                  : 'Save & Continue to Next Page →'}
               </span>
-              <ArrowRight className="w-4 h-4" />
+              {saveUiState === 'idle' && <ArrowRight className="w-4 h-4" />}
             </button>
           </>
         ) : (

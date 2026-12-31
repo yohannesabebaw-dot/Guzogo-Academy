@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { useLms } from '../../context/LmsContext';
 import { REAL_PLATFORMS } from '../../data/platforms';
-import { getUnseenQuestionCount } from '../../services/quizEngine';
+import { getUnseenQuestionCount, resolveAttemptQuestions } from '../../services/quizEngine';
 import { CertificateRibbonArt } from '../visuals/EditorialIllustrations';
 
 const LETTERS = ['A', 'B', 'C', 'D'] as const;
@@ -424,8 +424,10 @@ export const CertificationView: React.FC = () => {
         ) : (
           lastAttempt && (
             <div className="space-y-5">
-              {lastAttempt.questions.map((q, idx) => {
-                const picked = lastAttempt.selectedIndices[idx];
+              {resolveAttemptQuestions(lastAttempt, liveQuestionBanks['cert-written'] || []).map((q, idx) => {
+                const picked =
+                  lastAttempt.answers?.[idx]?.selectedOptionIndex ??
+                  lastAttempt.selectedIndices[idx];
                 const ok = picked === q.shuffledCorrectIndex;
                 return (
                   <div key={q.questionId} className="rounded-xl border border-brand-border p-5 space-y-3">

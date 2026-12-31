@@ -1,5 +1,6 @@
 import {
   BankQuestion,
+  CompactAttemptAnswer,
   DrawnQuestionSnapshot,
   LessonProgress,
   PageQuizAttempt,
@@ -67,6 +68,61 @@ export function getUnseenQuestionCount(
 }
 
 /**
+ * Resolves question text, shuffled options, and explanations client-side from `/src/data/questions/`
+ * for compact attempt records while keeping full backward compatibility with legacy stored objects.
+ */
+export function resolveAttemptQuestions(
+  attempt: PageQuizAttempt,
+  bank: BankQuestion[]
+): DrawnQuestionSnapshot[] {
+  if (Array.isArray(attempt.questions) && attempt.questions.length > 0) {
+    return attempt.questions;
+  }
+
+  const byId = new Map(bank.map((q) => [q.id, q]));
+  return (attempt.answers || []).map((ans) => {
+    const q = byId.get(ans.questionId);
+    const order: [number, number, number, number] =
+      ans.optionOrder && ans.optionOrder.length === 4 ? ans.optionOrder : [0, 1, 2, 3];
+
+    if (!q) {
+      return {
+        questionId: ans.questionId,
+        stem: `Question ${ans.questionId}`,
+        shuffledOptions: ['Option A', 'Option B', 'Option C', 'Option D'],
+        shuffledCorrectIndex: ans.isCorrect ? ans.selectedOptionIndex : 0,
+        optionOrder: order,
+        source: 'reading',
+        difficulty: 'comprehension',
+        explanation: 'Question details resolved from the lesson bank.',
+        category: 'general',
+      };
+    }
+
+    const shuffledOptions: [string, string, string, string] = [
+      q.options[order[0]] ?? q.options[0],
+      q.options[order[1]] ?? q.options[1],
+      q.options[order[2]] ?? q.options[2],
+      q.options[order[3]] ?? q.options[3],
+    ];
+    const shuffledCorrectIndex = Math.max(0, order.indexOf(q.correctIndex));
+
+    return {
+      questionId: q.id,
+      stem: q.stem,
+      shuffledOptions,
+      shuffledCorrectIndex,
+      optionOrder: order,
+      source: q.source,
+      timestamp: q.timestamp,
+      difficulty: q.difficulty,
+      explanation: q.explanation,
+      category: q.category || 'general',
+    };
+  });
+}
+
+/**
  * Stratified non-repeating draw of 10 questions from a 50-question bank:
  * - Zero overlap across Attempts 1–5 (50 unique questions -> 5 clean attempts)
  * - Balanced ~5-6 reading + ~4-5 video whenever bank has >= 15 video questions
@@ -99,11 +155,15 @@ export function prepareNextAttemptDraw(
   let available = bank.filter((q) => !usedSet.has(q.id));
   let nextRound = progress.currentRound || 1;
 
-  // Cycle reset once fewer than drawSize unused questions remain
   if (available.length < drawSize) {
     nextRound += 1;
     const prevAttempt = progress.attempts[progress.attempts.length - 1];
-    const prevIds = new Set(prevAttempt ? prevAttempt.questions.map((q) => q.questionId) : []);
+    const prevQIds = prevAttempt
+      ? (prevAttempt.answers?.map((a) => a.questionId) ||
+          prevAttempt.questions?.map((q) => q.questionId) ||
+          [])
+      : [];
+    const prevIds = new Set(prevQIds);
     usedSet = new Set();
     available = bank.filter((q) => !prevIds.has(q.id));
     if (available.length < drawSize) {
@@ -114,7 +174,6 @@ export function prepareNextAttemptDraw(
   let chosen: BankQuestion[] = [];
 
   if (lessonId === 'cert-written') {
-    // Guarantee cancellation-policy & payment-verification representation in every draw
     const availPolicy = shuffleArray(
       available.filter((q) => q.category === 'cancellation-policy')
     );
@@ -125,7 +184,11 @@ export function prepareNextAttemptDraw(
     const takePay = availPay.slice(0, Math.min(2, availPay.length));
     const pickedIds = new Set([...takePolicy, ...takePay].map((q) => q.id));
     const remainingPool = shuffleArray(available.filter((q) => !pickedIds.has(q.id)));
-    chosen = [...takePolicy, ...takePay, ...remainingPool.slice(0, Math.max(0, drawSize - pickedIds.size))];
+    chosen = [
+      ...takePolicy,
+      ...takePay,
+      ...remainingPool.slice(0, Math.max(0, drawSize - pickedIds.size)),
+    ];
   } else {
     const availVideo = shuffleArray(available.filter((q) => q.source === 'video'));
     const availReading = shuffleArray(available.filter((q) => q.source === 'reading'));
@@ -138,7 +201,11 @@ export function prepareNextAttemptDraw(
       const pickedReading = availReading.slice(0, targetReading);
       const pickedIds = new Set([...pickedVideo, ...pickedReading].map((q) => q.id));
       const fill = shuffleArray(available.filter((q) => !pickedIds.has(q.id)));
-      chosen = [...pickedReading, ...pickedVideo, ...fill.slice(0, Math.max(0, drawSize - pickedIds.size))];
+      chosen = [
+        ...pickedReading,
+        ...pickedVideo,
+        ...fill.slice(0, Math.max(0, drawSize - pickedIds.size)),
+      ];
     } else {
       chosen = shuffleArray(available).slice(0, drawSize);
     }
@@ -146,10 +213,7 @@ export function prepareNextAttemptDraw(
 
   const snapshots = shuffleArray(chosen).map(createShuffledSnapshot);
   const nextAttemptNumber = progress.attempts.length + 1;
-  const nextUsedIds = [
-    ...Array.from(usedSet),
-    ...chosen.map((q) => q.id),
-  ];
+  const nextUsedIds = [...Array.from(usedSet), ...chosen.map((q) => q.id)];
 
   const draw = {
     attemptNumber: nextAttemptNumber,
@@ -189,11 +253,20 @@ export function gradeLessonAttempt(
   let payTotal = 0;
   let payCorrect = 0;
   const missedQuestionIds: string[] = [];
+  const compactAnswers: CompactAttemptAnswer[] = [];
 
   activeDraw.questions.forEach((q, idx) => {
-    const ok = selectedIndices[idx] === q.shuffledCorrectIndex;
+    const picked = selectedIndices[idx] ?? -1;
+    const ok = picked === q.shuffledCorrectIndex;
     if (ok) correct += 1;
     else missedQuestionIds.push(q.questionId);
+
+    compactAnswers.push({
+      questionId: q.questionId,
+      selectedOptionIndex: picked,
+      optionOrder: q.optionOrder,
+      isCorrect: ok,
+    });
 
     if (q.category === 'cancellation-policy') {
       policyTotal += 1;
@@ -209,19 +282,25 @@ export function gradeLessonAttempt(
   const policyPct = policyTotal ? Math.round((policyCorrect / policyTotal) * 100) : 100;
   const paymentPct = payTotal ? Math.round((payCorrect / payTotal) * 100) : 100;
   const passed = pct >= requiredPct;
+  const isoNow = new Date().toISOString();
 
+  // Store compact attempt payload in DB/state (question stems/options/explanations resolved client-side)
   const attempt: PageQuizAttempt = {
+    attemptId: `${lessonId}-att-${activeDraw.attemptNumber}-${Date.now()}`,
     attemptNumber: activeDraw.attemptNumber,
     round: activeDraw.round,
+    lessonId,
     pageId: lessonId,
-    questions: activeDraw.questions,
+    answers: compactAnswers,
     selectedIndices,
     scoreCount: correct,
     totalCount: activeDraw.questions.length,
+    score: pct,
     pct,
     passed,
     requiredPct,
-    attemptedAt: new Date().toISOString().slice(0, 16).replace('T', ' ') + ' EAT',
+    attemptedAt: isoNow.slice(0, 16).replace('T', ' ') + ' EAT',
+    submittedAt: isoNow,
     missedQuestionIds,
   };
 
