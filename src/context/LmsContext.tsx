@@ -355,6 +355,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, []);
 
   const hydratedAdminRef = useRef(false);
+  const adminDirtyRef = useRef(false);
   const hydratedTraineeEmailRef = useRef<string | null>(null);
   const activeAuthEpochRef = useRef(0);
   const isHydratedRef = useRef(isHydrated);
@@ -545,56 +546,106 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [users, liveModules]
   );
 
-  // Parallelized startup hydration (checkSyncStatus + loadAdminStateRemote + verifySessionRemote)
-  // followed by automatic additive device progress sync for trainees or cohort load for trainers
+  // Runs ONCE on mount (`[]`) so updating CMS `liveModules` never cancels in-flight hydration.
+  // Wrapped in try/finally + 9s safety timeout so UI never freezes on "Syncing..." if network drops.
   useEffect(() => {
     let active = true;
     const bootEpoch = activeAuthEpochRef.current;
-    (async () => {
-      const [status, remoteAdmin, verified] = await Promise.all([
-        storageService.checkSyncStatus(),
-        storageService.loadAdminStateRemote(),
-        authService.verifySessionRemote(),
-      ]);
+
+    const releaseHydration = () => {
       if (!active || bootEpoch !== activeAuthEpochRef.current) return;
+      isHydratedRef.current = true;
+      setIsHydrated(true);
+    };
 
-      setSyncStatus(status);
-      hydratedAdminRef.current = true;
-      setAdminState(remoteAdmin);
-      const hydratedMods = resolveLiveModules(remoteAdmin.cmsModules);
-      setSession(verified);
+    const failsafeTimer = setTimeout(() => {
+      if (!active || isHydratedRef.current) return;
+      console.warn('[GuzoGo Boot] Hydration safety timeout reached (9s) — releasing UI with cached state.');
+      releaseHydration();
+    }, 9000);
 
-      if (verified?.role === 'trainee') {
-        const cleanEmail = normalizeEmail(verified.email);
-        const remoteRes = await storageService.syncDeviceProgressToSupabase(cleanEmail, hydratedMods);
+    (async () => {
+      try {
+        // Hydrate CMS overrides & sync status in background so large CMS payloads never delay boot
+        void storageService
+          .loadAdminStateRemote()
+          .then((remoteAdmin) => {
+            if (!active || bootEpoch !== activeAuthEpochRef.current) return;
+            hydratedAdminRef.current = true;
+            adminDirtyRef.current = false;
+            setAdminState(remoteAdmin);
+          })
+          .catch((err) => {
+            console.warn('[GuzoGo Boot] Background CMS hydration skipped:', err);
+          });
+
+        void storageService
+          .checkSyncStatus()
+          .then((status) => {
+            if (!active || bootEpoch !== activeAuthEpochRef.current) return;
+            setSyncStatus(status);
+          })
+          .catch(() => {
+            // Ignored; primary fetches also report sync errors
+          });
+
+        const verified = await authService.verifySessionRemote();
         if (!active || bootEpoch !== activeAuthEpochRef.current) return;
-        hydratedTraineeEmailRef.current = cleanEmail;
-        latestStateRef.current = remoteRes.state;
-        setState(remoteRes.state);
-        setHasPendingOutbox(storageService.hasPendingOutbox(cleanEmail));
-        isHydratedRef.current = true;
-        setIsHydrated(true);
-        if (remoteRes.ok) {
-          setProgressSaveError(null);
-          setLastSavedAt(new Date().toISOString());
-        } else if (remoteRes.error) {
-          setProgressSaveError(`Unable to load remote progress: ${remoteRes.error}`);
+
+        hydratedAdminRef.current = true;
+        setSession(verified);
+        const currentMods = resolveLiveModules(storageService.loadAdminState().cmsModules);
+
+        if (verified?.role === 'trainee') {
+          const cleanEmail = normalizeEmail(verified.email);
+          const remoteRes = await storageService.syncDeviceProgressToSupabase(cleanEmail, currentMods);
+          if (!active || bootEpoch !== activeAuthEpochRef.current) return;
+          hydratedTraineeEmailRef.current = cleanEmail;
+          latestStateRef.current = remoteRes.state;
+          setState(remoteRes.state);
+          setHasPendingOutbox(storageService.hasPendingOutbox(cleanEmail));
+          if (remoteRes.ok) {
+            setProgressSaveError(null);
+            setLastSavedAt(new Date().toISOString());
+          } else if (remoteRes.error) {
+            setProgressSaveError(`Unable to load remote progress: ${remoteRes.error}`);
+          }
+        } else if (verified?.role === 'trainer') {
+          hydratedTraineeEmailRef.current = null;
+          setIsRefreshingCohort(true);
+          try {
+            const cohort = await storageService.fetchTrainerCohortRemote(currentMods);
+            if (!active || bootEpoch !== activeAuthEpochRef.current) return;
+            setUsers(cohort.users);
+            setAllTraineeStates(cohort.traineeStates);
+            setLastSyncedAt(cohort.syncedAt);
+            if (!cohort.ok) {
+              setCohortSyncError(cohort.error || 'Failed to sync cohort progress from Supabase.');
+            } else {
+              setCohortSyncError(null);
+              setSyncStatus({ mode: 'remote-active', label: 'Live Supabase Sync: Connected' });
+            }
+          } finally {
+            if (active && bootEpoch === activeAuthEpochRef.current) {
+              setIsRefreshingCohort(false);
+            }
+          }
+        } else {
+          hydratedTraineeEmailRef.current = null;
         }
-      } else if (verified?.role === 'trainer') {
-        hydratedTraineeEmailRef.current = null;
-        await refreshAllTraineeStates();
-        if (!active || bootEpoch !== activeAuthEpochRef.current) return;
-        isHydratedRef.current = true;
-        setIsHydrated(true);
-      } else {
-        isHydratedRef.current = true;
-        setIsHydrated(true);
+      } catch (err) {
+        console.error('[GuzoGo Boot] Unexpected hydration error:', err);
+      } finally {
+        clearTimeout(failsafeTimer);
+        releaseHydration();
       }
     })();
+
     return () => {
       active = false;
+      clearTimeout(failsafeTimer);
     };
-  }, [refreshAllTraineeStates]);
+  }, []);
 
   // Automatic device-sync & offline-outbox flush for signed-in trainees
   // Triggers on tab focus (`visibilitychange`), `online` reconnect, and `pagehide` (`keepalive`)
@@ -774,10 +825,9 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [session?.role, session?.email, isHydrated, commitStateLocally]);
 
   useEffect(() => {
-    if (hydratedAdminRef.current) {
+    if (hydratedAdminRef.current && adminDirtyRef.current) {
+      adminDirtyRef.current = false;
       void storageService.saveAdminStateRemote(adminState);
-    } else {
-      storageService.saveAdminState(adminState);
     }
   }, [adminState]);
 
@@ -1037,44 +1087,57 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setProgressSaveError(null);
     setCohortSyncError(null);
 
-    const remoteAdmin = await storageService.loadAdminStateRemote();
-    if (opEpoch !== activeAuthEpochRef.current) return res;
-    hydratedAdminRef.current = true;
-    setAdminState(remoteAdmin);
-    const hydratedMods = resolveLiveModules(remoteAdmin.cmsModules);
+    try {
+      // Refresh CMS overrides in background so sign-in opens immediately (<2s)
+      void storageService
+        .loadAdminStateRemote()
+        .then((remoteAdmin) => {
+          if (opEpoch !== activeAuthEpochRef.current) return;
+          hydratedAdminRef.current = true;
+          adminDirtyRef.current = false;
+          setAdminState(remoteAdmin);
+        })
+        .catch(() => {
+          // Cached CMS fallback already loaded
+        });
 
-    if (res.session.role === 'trainee') {
-      const loadedRes = await storageService.syncDeviceProgressToSupabase(
-        nextEmail,
-        hydratedMods
-      );
-      if (opEpoch !== activeAuthEpochRef.current) return res;
-      hydratedTraineeEmailRef.current = nextEmail;
-      latestStateRef.current = loadedRes.state;
-      setState(loadedRes.state);
-      setHasPendingOutbox(storageService.hasPendingOutbox(nextEmail));
-      isHydratedRef.current = true;
-      setIsHydrated(true);
-      if (loadedRes.ok) {
-        setProgressSaveError(null);
-        setLastSavedAt(new Date().toISOString());
-      } else if (loadedRes.error) {
-        setProgressSaveError(`Unable to load remote progress: ${loadedRes.error}`);
+      hydratedAdminRef.current = true;
+      const currentMods = resolveLiveModules(storageService.loadAdminState().cmsModules);
+
+      if (res.session.role === 'trainee') {
+        const loadedRes = await storageService.syncDeviceProgressToSupabase(
+          nextEmail,
+          currentMods
+        );
+        if (opEpoch !== activeAuthEpochRef.current) return res;
+        hydratedTraineeEmailRef.current = nextEmail;
+        latestStateRef.current = loadedRes.state;
+        setState(loadedRes.state);
+        setHasPendingOutbox(storageService.hasPendingOutbox(nextEmail));
+        if (loadedRes.ok) {
+          setProgressSaveError(null);
+          setLastSavedAt(new Date().toISOString());
+        } else if (loadedRes.error) {
+          setProgressSaveError(`Unable to load remote progress: ${loadedRes.error}`);
+        }
+        setActivePageState('dashboard');
+        syncUrl('/dashboard');
+      } else {
+        hydratedTraineeEmailRef.current = null;
+        await refreshAllTraineeStates();
+        if (opEpoch !== activeAuthEpochRef.current) return res;
+        const previewBlank = createDefaultLearnerState('trainer-preview@guzogo.com');
+        latestStateRef.current = previewBlank;
+        setState(previewBlank);
+        setAdminTabState('overview');
+        setActivePageState('admin');
+        syncUrl('/admin');
       }
-      setActivePageState('dashboard');
-      syncUrl('/dashboard');
-    } else {
-      hydratedTraineeEmailRef.current = null;
-      await refreshAllTraineeStates();
-      if (opEpoch !== activeAuthEpochRef.current) return res;
-      const previewBlank = createDefaultLearnerState('trainer-preview@guzogo.com');
-      latestStateRef.current = previewBlank;
-      setState(previewBlank);
-      isHydratedRef.current = true;
-      setIsHydrated(true);
-      setAdminTabState('overview');
-      setActivePageState('admin');
-      syncUrl('/admin');
+    } finally {
+      if (opEpoch === activeAuthEpochRef.current) {
+        isHydratedRef.current = true;
+        setIsHydrated(true);
+      }
     }
 
     return res;
@@ -1553,8 +1616,13 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   // Live CMS Mutations (Course, Question Banks, Videos)
+  const mutateAdminState = (updater: (prev: AdminSharedState) => AdminSharedState) => {
+    adminDirtyRef.current = true;
+    setAdminState(updater);
+  };
+
   const saveCmsModules = (modules: CourseModule[]) => {
-    setAdminState((prev) => ({
+    mutateAdminState((prev) => ({
       ...prev,
       cmsModules: deepClone(modules),
     }));
@@ -1565,7 +1633,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const seedPage = seedMod?.pages.find((p) => p.id === pageId);
     if (!seedPage) return;
 
-    setAdminState((prev) => {
+    mutateAdminState((prev) => {
       const current = deepClone(resolveLiveModules(prev.cmsModules));
       const targetMod = current.find((m) => m.id === moduleId);
       if (!targetMod) return prev;
@@ -1586,7 +1654,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetAllCmsModulesToDefault = () => {
-    setAdminState((prev) => ({
+    mutateAdminState((prev) => ({
       ...prev,
       cmsModules: undefined,
       videoOverrides: undefined,
@@ -1594,7 +1662,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const setQuestionBankForLesson = (bankId: string, questions: BankQuestion[]) => {
-    setAdminState((prev) => ({
+    mutateAdminState((prev) => ({
       ...prev,
       questionBankOverrides: {
         ...(prev.questionBankOverrides || {}),
@@ -1604,7 +1672,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const upsertQuestionInBank = (bankId: string, question: BankQuestion) => {
-    setAdminState((prev) => {
+    mutateAdminState((prev) => {
       const currentMap = resolveLiveQuestionBanks(prev.questionBankOverrides);
       const existingList = [...(currentMap[bankId] || [])];
       const idx = existingList.findIndex((q) => q.id === question.id);
@@ -1621,7 +1689,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const deleteQuestionFromBank = (bankId: string, questionId: string) => {
-    setAdminState((prev) => {
+    mutateAdminState((prev) => {
       const currentMap = resolveLiveQuestionBanks(prev.questionBankOverrides);
       const existingList = (currentMap[bankId] || []).filter((q) => q.id !== questionId);
       return {
@@ -1635,7 +1703,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const resetQuestionBankToDefault = (bankId: string) => {
-    setAdminState((prev) => {
+    mutateAdminState((prev) => {
       const next = { ...(prev.questionBankOverrides || {}) };
       delete next[bankId];
       return {
@@ -1646,7 +1714,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const upsertVideoResource = (video: VideoResource) => {
-    setAdminState((prev) => ({
+    mutateAdminState((prev) => ({
       ...prev,
       videoOverrides: {
         ...(prev.videoOverrides || {}),
@@ -2128,19 +2196,19 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         hydrateTrainerRecoveredEntry,
         privateVideoUrls: adminState.privateVideoUrls,
         setPrivateVideoUrl: (videoId, url) =>
-          setAdminState((prev) => ({
+          mutateAdminState((prev) => ({
             ...prev,
             privateVideoUrls: { ...prev.privateVideoUrls, [videoId]: url },
           })),
         platformUrlOverrides: adminState.platformUrlOverrides,
         setPlatformUrlOverride: (platformId, url) =>
-          setAdminState((prev) => ({
+          mutateAdminState((prev) => ({
             ...prev,
             platformUrlOverrides: { ...prev.platformUrlOverrides, [platformId]: url },
           })),
         imageUrlOverrides: adminState.imageUrlOverrides,
         setImageUrlOverride: (key, url) =>
-          setAdminState((prev) => ({
+          mutateAdminState((prev) => ({
             ...prev,
             imageUrlOverrides: { ...prev.imageUrlOverrides, [key]: url },
           })),

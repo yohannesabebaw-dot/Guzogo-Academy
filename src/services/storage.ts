@@ -767,10 +767,11 @@ async function fetchMatchingProgressRowsRemote(
   normalizedEmail: string
 ): Promise<{ ok: boolean; rows: DbProgressRow[]; error?: string }> {
   const escaped = normalizedEmail.replace(/([%_\\])/g, '\\$1');
-  const res = await sb
-    .from('trainee_progress')
-    .select('*')
-    .ilike('user_email', `%${escaped}%`);
+  const res = await withTimeout(
+    sb.from('trainee_progress').select('*').ilike('user_email', `%${escaped}%`),
+    SAVE_TIMEOUT_MS,
+    'Timed out fetching trainee progress from Supabase.'
+  );
 
   if (res.error) {
     return { ok: false, rows: [], error: res.error.message };
@@ -1201,10 +1202,14 @@ export const storageService = {
     }
 
     try {
-      const [usersProbe, progressProbe] = await Promise.all([
-        sb.from('users').select('email', { head: true, count: 'exact' }),
-        sb.from('trainee_progress').select('user_email', { head: true, count: 'exact' }),
-      ]);
+      const [usersProbe, progressProbe] = await withTimeout(
+        Promise.all([
+          sb.from('users').select('email', { head: true, count: 'exact' }),
+          sb.from('trainee_progress').select('user_email', { head: true, count: 'exact' }),
+        ]),
+        SAVE_TIMEOUT_MS,
+        'Supabase connectivity check timed out.'
+      );
       const firstErr = usersProbe.error || progressProbe.error;
       if (firstErr) {
         console.error('[GuzoGo Storage] Supabase connectivity error:', firstErr);
@@ -1392,11 +1397,11 @@ export const storageService = {
     }
 
     try {
-      const { data, error } = await sb
-        .from('users')
-        .select('*')
-        .eq('email', clean)
-        .maybeSingle();
+      const { data, error } = await withTimeout(
+        sb.from('users').select('*').eq('email', clean).maybeSingle(),
+        SAVE_TIMEOUT_MS,
+        'Timed out checking user directory.'
+      );
 
       if (error) {
         console.error('[GuzoGo Storage] findUserByEmailRemote error:', error);
@@ -2011,10 +2016,14 @@ export const storageService = {
     }
 
     try {
-      const [usersRes, progressRes] = await Promise.all([
-        sb.from('users').select('*').order('created_at', { ascending: true }),
-        sb.from('trainee_progress').select('*'),
-      ]);
+      const [usersRes, progressRes] = await withTimeout(
+        Promise.all([
+          sb.from('users').select('*').order('created_at', { ascending: true }),
+          sb.from('trainee_progress').select('*'),
+        ]),
+        SAVE_TIMEOUT_MS,
+        'Timed out loading cohort from Supabase.'
+      );
 
       const err = usersRes.error || progressRes.error;
       if (err) {
@@ -2776,11 +2785,15 @@ export const storageService = {
 
     try {
       // Lightweight version check first so trainees don't re-download multi-MB CMS bundles unnecessarily
-      const versionProbe = await sb
-        .from('course_overrides')
-        .select('updated_at')
-        .eq('id', CMS_OVERRIDE_ROW_ID)
-        .maybeSingle();
+      const versionProbe = await withTimeout(
+        sb
+          .from('course_overrides')
+          .select('updated_at')
+          .eq('id', CMS_OVERRIDE_ROW_ID)
+          .maybeSingle(),
+        SAVE_TIMEOUT_MS,
+        'Timed out checking CMS version.'
+      );
 
       if (versionProbe.error) {
         console.error('[GuzoGo Storage] loadAdminStateRemote version check error:', versionProbe.error);
@@ -2804,11 +2817,15 @@ export const storageService = {
         return localAdmin;
       }
 
-      const { data, error } = await sb
-        .from('course_overrides')
-        .select('payload_json, updated_at')
-        .eq('id', CMS_OVERRIDE_ROW_ID)
-        .maybeSingle();
+      const { data, error } = await withTimeout(
+        sb
+          .from('course_overrides')
+          .select('payload_json, updated_at')
+          .eq('id', CMS_OVERRIDE_ROW_ID)
+          .maybeSingle(),
+        30000,
+        'Timed out loading CMS bundle.'
+      );
 
       if (error || !data?.payload_json) {
         if (error) console.error('[GuzoGo Storage] loadAdminStateRemote error:', error);
