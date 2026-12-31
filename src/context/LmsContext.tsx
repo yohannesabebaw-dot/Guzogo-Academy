@@ -20,7 +20,10 @@ import {
   gradeLessonAttempt,
   prepareNextAttemptDraw,
 } from '../services/quizEngine';
-import { computeTraineeProgressMetrics } from '../services/progressMetrics';
+import {
+  computeTraineeProgressMetrics,
+  isLivePagePassed,
+} from '../services/progressMetrics';
 import {
   createDefaultLearnerState,
   normalizeEmail,
@@ -44,6 +47,7 @@ import {
   PlatformId,
   RolePlayRubricScore,
   ShadowingEntry,
+  TraineeProgressHistoryEntry,
   UserRole,
   VideoResource,
 } from '../types/lms';
@@ -80,6 +84,9 @@ interface LmsContextValue {
   setActivePage: (page: AppPage) => void;
   blockedRouteReason: string | null;
   state: LearnerState;
+  isHydrated: boolean;
+  isSavingProgress: boolean;
+  retryProgressSave: () => Promise<boolean>;
   setTraineeName: (name: string) => void;
   openLessonPage: (moduleId: string, pageId: string) => void;
   openResultsPage: (moduleId: string, pageId: string) => void;
@@ -90,10 +97,13 @@ interface LmsContextValue {
     moduleId: string,
     pageId: string,
     selectedIndices: number[]
-  ) => void;
+  ) => Promise<boolean>;
   retakePageQuiz: (moduleId: string, pageId: string) => void;
   advanceFromResults: (moduleId: string, pageId: string) => void;
-  markNonQuizPageCompleteAndContinue: (moduleId: string, pageId: string) => void;
+  markNonQuizPageCompleteAndContinue: (
+    moduleId: string,
+    pageId: string
+  ) => Promise<boolean>;
   ensureCertWrittenDraw: () => {
     attemptNumber: number;
     round: number;
@@ -157,6 +167,19 @@ interface LmsContextValue {
   resetTraineeLessonBank: (email: string, lessonId: string) => void;
   resetTraineeAccount: (
     email: string
+  ) => Promise<{ ok: true; state: LearnerState } | { ok: false; message: string }>;
+  fetchTraineeHistory: (
+    email: string
+  ) => Promise<{ ok: boolean; entries: TraineeProgressHistoryEntry[]; error?: string }>;
+  restoreTraineeSnapshot: (
+    email: string,
+    snapshotJson: Partial<LearnerState>,
+    reason: string
+  ) => Promise<{ ok: true; state: LearnerState } | { ok: false; message: string }>;
+  applyTrainerManualRecovery: (
+    email: string,
+    targetCompletedPageIds: string[],
+    reason: string
   ) => Promise<{ ok: true; state: LearnerState } | { ok: false; message: string }>;
 
   privateVideoUrls: Record<string, string>;
@@ -251,6 +274,8 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [progressSaveError, setProgressSaveError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isRefreshingCohort, setIsRefreshingCohort] = useState(false);
+  const [isHydrated, setIsHydrated] = useState<boolean>(() => !authService.getSession());
+  const [isSavingProgress, setIsSavingProgress] = useState(false);
   const [adminTab, setAdminTabState] = useState<AdminRouteTab>('overview');
   const [activePage, setActivePageState] = useState<AppPage>(() => {
     const s = authService.getSession();
@@ -313,6 +338,87 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const hydratedAdminRef = useRef(false);
   const hydratedTraineeEmailRef = useRef<string | null>(null);
   const activeAuthEpochRef = useRef(0);
+  const isHydratedRef = useRef(isHydrated);
+  isHydratedRef.current = isHydrated;
+  const latestStateRef = useRef(state);
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
+  const saveQueueRef = useRef<Promise<boolean>>(Promise.resolve(true));
+  const pendingRetryRef = useRef<{ state: LearnerState; reason: string } | null>(null);
+
+  const commitStateLocally = useCallback((updater: (prev: LearnerState) => LearnerState): LearnerState => {
+    const next = updater(latestStateRef.current);
+    latestStateRef.current = next;
+    setState(next);
+    return next;
+  }, []);
+
+  const persistTraineeStateNow = useCallback(
+    (nextState: LearnerState, reason: string): Promise<boolean> => {
+      const currentSession = sessionRef.current;
+      if (currentSession?.role !== 'trainee') {
+        return Promise.resolve(true);
+      }
+      if (!isHydratedRef.current || hydratedTraineeEmailRef.current !== normalizeEmail(currentSession.email)) {
+        console.warn('[ProgressSync] Blocked premature save prior to remote hydration:', reason);
+        return Promise.resolve(false);
+      }
+
+      const sessionEmail = normalizeEmail(currentSession.email);
+      const opEpoch = activeAuthEpochRef.current;
+      pendingRetryRef.current = { state: nextState, reason };
+
+      const chained = saveQueueRef.current.then(async () => {
+        if (opEpoch !== activeAuthEpochRef.current) return false;
+        setIsSavingProgress(true);
+        try {
+          const res = await storageService.saveUserStateRemote(sessionEmail, nextState, {
+            reason,
+            modules: liveModules,
+          });
+          if (opEpoch !== activeAuthEpochRef.current) return false;
+
+          if (!res.ok || !res.state) {
+            const errMsg = res.error || 'Failed to save your progress to Supabase.';
+            setProgressSaveError(errMsg);
+            return false;
+          }
+
+          if (pendingRetryRef.current?.state === nextState) {
+            pendingRetryRef.current = null;
+          }
+          setProgressSaveError(null);
+
+          const verified = res.state;
+          commitStateLocally((prev) => ({
+            ...verified,
+            activeModuleId: prev.activeModuleId,
+            activePageId: prev.activePageId,
+          }));
+          setAllTraineeStates((prev) => ({
+            ...prev,
+            [sessionEmail]: verified,
+          }));
+          return true;
+        } finally {
+          if (opEpoch === activeAuthEpochRef.current) {
+            setIsSavingProgress(false);
+          }
+        }
+      });
+
+      saveQueueRef.current = chained.catch(() => false);
+      return saveQueueRef.current;
+    },
+    [liveModules, commitStateLocally]
+  );
+
+  const retryProgressSave = useCallback(async (): Promise<boolean> => {
+    const pending = pendingRetryRef.current;
+    const targetState = pending ? pending.state : latestStateRef.current;
+    const reason = pending ? pending.reason : 'manual-retry-save';
+    return persistTraineeStateNow(targetState, reason);
+  }, [persistTraineeStateNow]);
 
   const refreshAllTraineeStates = useCallback(async () => {
     setIsRefreshingCohort(true);
@@ -340,7 +446,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const clean = normalizeEmail(emailInput);
       if (!clean) return;
       const meta = users.find((u) => normalizeEmail(u.email) === clean);
-      const res = await storageService.loadTraineeRowForTrainerRemote(clean, meta);
+      const res = await storageService.loadTraineeRowForTrainerRemote(clean, meta, liveModules);
       setAllTraineeStates((prev) => ({
         ...prev,
         [clean]: res.state,
@@ -350,7 +456,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setCohortSyncError(`Failed to load ${clean} from Supabase: ${res.error}`);
       }
     },
-    [users]
+    [users, liveModules]
   );
 
   // Hydrate sync status, directory, CMS overrides & remote session/progress on boot
@@ -366,6 +472,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!active || bootEpoch !== activeAuthEpochRef.current) return;
       hydratedAdminRef.current = true;
       setAdminState(remoteAdmin);
+      const hydratedMods = resolveLiveModules(remoteAdmin.cmsModules);
 
       const verified = await authService.verifySessionRemote();
       if (!active || bootEpoch !== activeAuthEpochRef.current) return;
@@ -373,16 +480,25 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       if (verified?.role === 'trainee') {
         const cleanEmail = normalizeEmail(verified.email);
-        const remoteRes = await storageService.loadUserStateRemote(cleanEmail);
+        const remoteRes = await storageService.loadUserStateRemote(cleanEmail, hydratedMods);
         if (!active || bootEpoch !== activeAuthEpochRef.current) return;
         hydratedTraineeEmailRef.current = cleanEmail;
+        latestStateRef.current = remoteRes.state;
         setState(remoteRes.state);
+        isHydratedRef.current = true;
+        setIsHydrated(true);
         if (!remoteRes.ok && remoteRes.error) {
           setProgressSaveError(`Unable to load remote progress: ${remoteRes.error}`);
         }
       } else if (verified?.role === 'trainer') {
         hydratedTraineeEmailRef.current = null;
         await refreshAllTraineeStates();
+        if (!active || bootEpoch !== activeAuthEpochRef.current) return;
+        isHydratedRef.current = true;
+        setIsHydrated(true);
+      } else {
+        isHydratedRef.current = true;
+        setIsHydrated(true);
       }
     })();
     return () => {
@@ -410,30 +526,6 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [session?.role, loadSingleTraineeForInspect, refreshAllTraineeStates]);
 
-  // Persist ONLY real trainee state when active session email strictly matches state.userEmail
-  useEffect(() => {
-    if (session?.role === 'trainee') {
-      const sessionEmail = normalizeEmail(session.email);
-      const stateEmail = normalizeEmail(state.userEmail);
-      if (
-        hydratedTraineeEmailRef.current === sessionEmail &&
-        stateEmail === sessionEmail
-      ) {
-        void storageService.saveUserStateRemote(sessionEmail, state).then((res) => {
-          if (!res.ok && res.error) {
-            setProgressSaveError(`Failed to sync progress to cloud: ${res.error}`);
-          } else {
-            setProgressSaveError(null);
-          }
-        });
-        setAllTraineeStates((prev) => ({
-          ...prev,
-          [sessionEmail]: state,
-        }));
-      }
-    }
-  }, [session, state]);
-
   useEffect(() => {
     if (hydratedAdminRef.current) {
       void storageService.saveAdminStateRemote(adminState);
@@ -447,33 +539,9 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const mod = liveModules.find((m) => m.id === moduleId);
       const page = mod?.pages.find((p) => p.id === pageId);
       if (!page) return false;
-
-      if (page.quiz) {
-        const prog = state.lessonProgress[pageId];
-        const legacyAttempt = state.quizAttempts[pageId];
-        const passedQuiz = prog ? prog.passed : Boolean(legacyAttempt?.passed);
-        if (!passedQuiz) return false;
-        const signOffId = page.quiz.requireTrainerPlatformSignOff;
-        if (signOffId && !state.platformAccounts[signOffId].trainerVerified) {
-          return false;
-        }
-        return state.completedPageIds.includes(pageId);
-      }
-
-      if (page.showFinalExamEntry) {
-        return state.day15ExamResult?.passed === true;
-      }
-
-      return state.completedPageIds.includes(pageId);
+      return isLivePagePassed(state, page);
     },
-    [
-      liveModules,
-      state.lessonProgress,
-      state.quizAttempts,
-      state.platformAccounts,
-      state.completedPageIds,
-      state.day15ExamResult,
-    ]
+    [liveModules, state]
   );
 
   const isModuleCompleted = useCallback(
@@ -593,7 +661,10 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const mod = liveModules.find((m) => m.number === modNum);
         const pageId = resMatch[2];
         if (!mod) {
-          setActivePageState(currentSession.role === 'trainer' ? 'admin' : 'dashboard');
+          const home = currentSession.role === 'trainer' ? 'admin' : 'dashboard';
+          if (home === 'admin') setAdminTabState('overview');
+          setActivePageState(home);
+          syncUrl(home === 'admin' ? '/admin' : '/dashboard');
           return;
         }
         if (
@@ -617,7 +688,10 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         const modNum = Number(modMatch[1].replace('m', ''));
         const mod = liveModules.find((m) => m.number === modNum);
         if (!mod) {
-          setActivePageState(currentSession.role === 'trainer' ? 'admin' : 'dashboard');
+          const home = currentSession.role === 'trainer' ? 'admin' : 'dashboard';
+          if (home === 'admin') setAdminTabState('overview');
+          setActivePageState(home);
+          syncUrl(home === 'admin' ? '/admin' : '/dashboard');
           return;
         }
         if (currentSession.role === 'trainee' && !isModuleUnlocked(modNum)) {
@@ -662,17 +736,28 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (clean === '/certification') {
         setBlockedRouteReason(null);
         setActivePageState('certification');
+        return;
       }
+
+      // Fallback redirect for any unmatched or nested unknown path
+      setBlockedRouteReason(null);
+      const fallbackHome = currentSession.role === 'trainer' ? 'admin' : 'dashboard';
+      if (fallbackHome === 'admin') setAdminTabState('overview');
+      setActivePageState(fallbackHome);
+      syncUrl(fallbackHome === 'admin' ? '/admin' : '/dashboard');
     },
     [liveModules, isModuleUnlocked, isPageUnlocked, isPagePassed, syncUrl]
   );
 
   useEffect(() => {
+    if (session?.role === 'trainee' && !isHydrated) {
+      return;
+    }
     applyPathRouting(window.location.pathname, session);
     const onPop = () => applyPathRouting(window.location.pathname, session);
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
-  }, [applyPathRouting, session]);
+  }, [applyPathRouting, session, isHydrated]);
 
   const requestOtp = async (emailInput: string): Promise<OtpRequestResult> => {
     return authService.requestOtp(emailInput);
@@ -685,16 +770,19 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const res = await authService.verifyOtp(emailInput, codeInput);
     if (!res.ok) return res;
 
-    // Immediately clear any prior user's in-memory progress & advance auth epoch before switching
     activeAuthEpochRef.current += 1;
     const opEpoch = activeAuthEpochRef.current;
     const nextEmail = normalizeEmail(res.session.email);
     hydratedTraineeEmailRef.current = null;
-    setState(
+    isHydratedRef.current = false;
+    setIsHydrated(false);
+    pendingRetryRef.current = null;
+    const cleanBlank =
       res.session.role === 'trainee'
         ? createDefaultLearnerState(nextEmail)
-        : createDefaultLearnerState('trainer-preview@guzogo.com')
-    );
+        : createDefaultLearnerState('trainer-preview@guzogo.com');
+    latestStateRef.current = cleanBlank;
+    setState(cleanBlank);
     setAllTraineeStates({});
     setSession(res.session);
     setBlockedRouteReason(null);
@@ -706,12 +794,16 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (opEpoch !== activeAuthEpochRef.current) return res;
     hydratedAdminRef.current = true;
     setAdminState(remoteAdmin);
+    const hydratedMods = resolveLiveModules(remoteAdmin.cmsModules);
 
     if (res.session.role === 'trainee') {
-      const loadedRes = await storageService.loadUserStateRemote(nextEmail);
+      const loadedRes = await storageService.loadUserStateRemote(nextEmail, hydratedMods);
       if (opEpoch !== activeAuthEpochRef.current) return res;
       hydratedTraineeEmailRef.current = nextEmail;
+      latestStateRef.current = loadedRes.state;
       setState(loadedRes.state);
+      isHydratedRef.current = true;
+      setIsHydrated(true);
       if (!loadedRes.ok && loadedRes.error) {
         setProgressSaveError(`Unable to load remote progress: ${loadedRes.error}`);
       } else {
@@ -723,7 +815,11 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       hydratedTraineeEmailRef.current = null;
       await refreshAllTraineeStates();
       if (opEpoch !== activeAuthEpochRef.current) return res;
-      setState(createDefaultLearnerState('trainer-preview@guzogo.com'));
+      const previewBlank = createDefaultLearnerState('trainer-preview@guzogo.com');
+      latestStateRef.current = previewBlank;
+      setState(previewBlank);
+      isHydratedRef.current = true;
+      setIsHydrated(true);
       setAdminTabState('overview');
       setActivePageState('admin');
       syncUrl('/admin');
@@ -735,9 +831,14 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const signOut = () => {
     activeAuthEpochRef.current += 1;
     hydratedTraineeEmailRef.current = null;
+    isHydratedRef.current = false;
+    pendingRetryRef.current = null;
     authService.signOut();
     setSession(null);
-    setState(createDefaultLearnerState(''));
+    const blank = createDefaultLearnerState('');
+    latestStateRef.current = blank;
+    setState(blank);
+    setIsHydrated(true);
     setAllTraineeStates({});
     setBlockedRouteReason(null);
     setUnlockBanner(null);
@@ -821,7 +922,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
     if (isStrictLockedView && !isPageUnlocked(moduleId, pageId)) return;
     setBlockedRouteReason(null);
-    setState((prev) => ({
+    commitStateLocally((prev) => ({
       ...prev,
       activeModuleId: moduleId,
       activePageId: pageId,
@@ -834,14 +935,18 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const mod = liveModules.find((m) => m.id === moduleId);
     if (!mod) return;
     setBlockedRouteReason(null);
-    setState((prev) => ({ ...prev, activeModuleId: moduleId, activePageId: pageId }));
+    commitStateLocally((prev) => ({
+      ...prev,
+      activeModuleId: moduleId,
+      activePageId: pageId,
+    }));
     setActivePageState('results');
     syncUrl(`/modules/${mod.id}/lessons/${pageId}/results`);
   };
 
   const openCurrentActiveStep = () => {
     setBlockedRouteReason(null);
-    setState((prev) => ({
+    commitStateLocally((prev) => ({
       ...prev,
       activeModuleId: currentActiveTarget.module.id,
       activePageId: currentActiveTarget.pageId,
@@ -856,7 +961,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       if (!bank || bank.length === 0) return [];
       const bankById = new Map(bank.map((q) => [q.id, q]));
       const expectedSize = Math.min(10, bank.length);
-      const existing = state.lessonProgress[pageId];
+      const existing = latestStateRef.current.lessonProgress[pageId];
       if (
         existing?.activeDraw &&
         existing.activeDraw.questions.length === expectedSize &&
@@ -869,21 +974,22 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         bank,
         existing ? { ...existing, activeDraw: null } : undefined
       );
-      setState((prev) => ({
+      const next = commitStateLocally((prev) => ({
         ...prev,
         lessonProgress: {
           ...prev.lessonProgress,
           [pageId]: progress,
         },
       }));
+      void persistTraineeStateNow(next, `draw-quiz:${pageId}`);
       return draw.questions;
     },
-    [state.lessonProgress, liveQuestionBanks]
+    [liveQuestionBanks, commitStateLocally, persistTraineeStateNow]
   );
 
   const confirmPageCompletedToggle = (pageId: string) => {
     const bank = liveQuestionBanks[pageId];
-    setState((prev) => {
+    const next = commitStateLocally((prev) => {
       const confirmed = prev.confirmedCompletionPages.includes(pageId)
         ? prev.confirmedCompletionPages
         : [...prev.confirmedCompletionPages, pageId];
@@ -917,19 +1023,20 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
       };
     });
+    void persistTraineeStateNow(next, `confirm-module:${pageId}`);
   };
 
-  const submitPageQuizAttempt = (
+  const submitPageQuizAttempt = async (
     moduleId: string,
     pageId: string,
     selectedIndices: number[]
-  ) => {
+  ): Promise<boolean> => {
     const mod = liveModules.find((m) => m.id === moduleId);
     const page = mod?.pages.find((p) => p.id === pageId);
     const bank = liveQuestionBanks[pageId];
-    if (!mod || !page?.quiz || !bank || bank.length === 0) return;
+    if (!mod || !page?.quiz || !bank || bank.length === 0) return false;
 
-    setState((prev) => {
+    const next = commitStateLocally((prev) => {
       let prog = prev.lessonProgress[pageId];
       if (!prog?.activeDraw) {
         prog = prepareNextAttemptDraw(pageId, bank, prog).progress;
@@ -969,14 +1076,20 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       };
     });
 
+    const saved = await persistTraineeStateNow(next, `submit-quiz:${pageId}`);
+    if (!saved) {
+      return false;
+    }
+
     setActivePageState('results');
     syncUrl(`/modules/${mod.id}/lessons/${pageId}/results`);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    return true;
   };
 
   const retakePageQuiz = (moduleId: string, pageId: string) => {
     const bank = liveQuestionBanks[pageId];
-    setState((prev) => {
+    const next = commitStateLocally((prev) => {
       const existing = prev.lessonProgress[pageId];
       const nextProgress = bank
         ? prepareNextAttemptDraw(
@@ -998,6 +1111,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : prev.lessonProgress,
       };
     });
+    void persistTraineeStateNow(next, `retake-quiz:${pageId}`);
     openLessonPage(moduleId, pageId);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -1028,16 +1142,24 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
-  const markNonQuizPageCompleteAndContinue = (moduleId: string, pageId: string) => {
+  const markNonQuizPageCompleteAndContinue = async (
+    moduleId: string,
+    pageId: string
+  ): Promise<boolean> => {
     const mod = liveModules.find((m) => m.id === moduleId);
-    if (!mod) return;
+    if (!mod) return false;
 
-    setState((prev) => ({
+    const next = commitStateLocally((prev) => ({
       ...prev,
       completedPageIds: prev.completedPageIds.includes(pageId)
         ? prev.completedPageIds
         : [...prev.completedPageIds, pageId],
     }));
+
+    const saved = await persistTraineeStateNow(next, `complete-page:${pageId}`);
+    if (!saved) {
+      return false;
+    }
 
     const idx = mod.pages.findIndex((p) => p.id === pageId);
     if (idx < mod.pages.length - 1) {
@@ -1045,12 +1167,13 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } else if (mod.number === liveModules.length) {
       setActivePage('certification');
     }
+    return true;
   };
 
   // Day 15 Certification Written non-repeating draw
   const ensureCertWrittenDraw = useCallback(() => {
     const bank = liveQuestionBanks['cert-written'] || [];
-    const existing = state.lessonProgress['cert-written'];
+    const existing = latestStateRef.current.lessonProgress['cert-written'];
     const expectedSize = Math.min(10, bank.length);
     const bankIds = new Set(bank.map((q) => q.id));
     if (
@@ -1065,19 +1188,20 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       bank,
       existing ? { ...existing, activeDraw: null } : undefined
     );
-    setState((prev) => ({
+    const next = commitStateLocally((prev) => ({
       ...prev,
       lessonProgress: {
         ...prev.lessonProgress,
         'cert-written': progress,
       },
     }));
+    void persistTraineeStateNow(next, 'draw-cert-written');
     return draw;
-  }, [state.lessonProgress, liveQuestionBanks]);
+  }, [liveQuestionBanks, commitStateLocally, persistTraineeStateNow]);
 
   const submitCertWrittenAttempt = (selectedIndices: number[]) => {
     const bank = liveQuestionBanks['cert-written'] || [];
-    let prog = state.lessonProgress['cert-written'];
+    let prog = latestStateRef.current.lessonProgress['cert-written'];
     if (!prog?.activeDraw) {
       prog = prepareNextAttemptDraw('cert-written', bank, prog).progress;
     }
@@ -1087,7 +1211,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       selectedIndices,
       80
     );
-    setState((prev) => ({
+    const next = commitStateLocally((prev) => ({
       ...prev,
       lessonProgress: {
         ...prev.lessonProgress,
@@ -1098,12 +1222,13 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         'cert-written': attempt,
       },
     }));
+    void persistTraineeStateNow(next, 'submit-cert-written');
     return { attempt, policyPct, paymentPct };
   };
 
   const resetCertWrittenDrawForRetake = () => {
     const bank = liveQuestionBanks['cert-written'] || [];
-    setState((prev) => {
+    const next = commitStateLocally((prev) => {
       const existing = prev.lessonProgress['cert-written'];
       const { progress } = prepareNextAttemptDraw(
         'cert-written',
@@ -1118,6 +1243,7 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         },
       };
     });
+    void persistTraineeStateNow(next, 'retake-cert-written');
   };
 
   // Live CMS Mutations (Course, Question Banks, Videos)
@@ -1375,14 +1501,62 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     });
 
   const resetTraineeAccount = async (email: string) => {
-    const res = await storageService.resetUserStateRemote(email);
+    const res = await storageService.resetUserStateRemote(email, liveModules);
     if (!res.ok) {
       setCohortSyncError(res.message);
       return res;
     }
     const clean = normalizeEmail(email);
     setCohortSyncError(null);
-    setLastSyncedAt(res.state.lastActiveAt || new Date().toISOString());
+    setLastSyncedAt(new Date().toISOString());
+    setAllTraineeStates((prev) => ({ ...prev, [clean]: res.state }));
+    return res;
+  };
+
+  const fetchTraineeHistory = async (email: string) => {
+    return storageService.fetchTraineeHistoryRemote(email);
+  };
+
+  const restoreTraineeSnapshot = async (
+    email: string,
+    snapshotJson: Partial<LearnerState>,
+    reason: string
+  ) => {
+    const res = await storageService.restoreTraineeSnapshotRemote(
+      email,
+      snapshotJson,
+      reason,
+      liveModules
+    );
+    if (!res.ok) {
+      setCohortSyncError(res.message);
+      return res;
+    }
+    const clean = normalizeEmail(email);
+    setCohortSyncError(null);
+    setLastSyncedAt(new Date().toISOString());
+    setAllTraineeStates((prev) => ({ ...prev, [clean]: res.state }));
+    return res;
+  };
+
+  const applyTrainerManualRecovery = async (
+    email: string,
+    targetCompletedPageIds: string[],
+    reason: string
+  ) => {
+    const res = await storageService.applyTrainerManualRecoveryRemote(
+      email,
+      targetCompletedPageIds,
+      reason,
+      liveModules
+    );
+    if (!res.ok) {
+      setCohortSyncError(res.message);
+      return res;
+    }
+    const clean = normalizeEmail(email);
+    setCohortSyncError(null);
+    setLastSyncedAt(new Date().toISOString());
     setAllTraineeStates((prev) => ({ ...prev, [clean]: res.state }));
     return res;
   };
@@ -1422,7 +1596,13 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setActivePage,
         blockedRouteReason,
         state,
-        setTraineeName: (traineeName) => setState((prev) => ({ ...prev, traineeName })),
+        isHydrated,
+        isSavingProgress,
+        retryProgressSave,
+        setTraineeName: (traineeName) => {
+          const next = commitStateLocally((prev) => ({ ...prev, traineeName }));
+          void persistTraineeStateNow(next, 'update-name');
+        },
         openLessonPage,
         openResultsPage,
         openCurrentActiveStep,
@@ -1435,8 +1615,8 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ensureCertWrittenDraw,
         submitCertWrittenAttempt,
         resetCertWrittenDrawForRetake,
-        toggleVideoWatched: (videoId, watched) =>
-          setState((prev) => {
+        toggleVideoWatched: (videoId, watched) => {
+          const next = commitStateLocally((prev) => {
             const exists = prev.watchedVideoIds.includes(videoId);
             const nextWatched = watched === undefined ? !exists : watched;
             return {
@@ -1447,9 +1627,11 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   : [...prev.watchedVideoIds, videoId]
                 : prev.watchedVideoIds.filter((id) => id !== videoId),
             };
-          }),
-        togglePlatformSetupCheck: (platformId, key) =>
-          setState((prev) => ({
+          });
+          void persistTraineeStateNow(next, `watch-video:${videoId}`);
+        },
+        togglePlatformSetupCheck: (platformId, key) => {
+          const next = commitStateLocally((prev) => ({
             ...prev,
             platformAccounts: {
               ...prev.platformAccounts,
@@ -1461,9 +1643,11 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 },
               },
             },
-          })),
-        togglePlatformPracticalCheck: (platformId, key) =>
-          setState((prev) => ({
+          }));
+          void persistTraineeStateNow(next, `platform-setup:${platformId}`);
+        },
+        togglePlatformPracticalCheck: (platformId, key) => {
+          const next = commitStateLocally((prev) => ({
             ...prev,
             platformAccounts: {
               ...prev.platformAccounts,
@@ -1475,22 +1659,30 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                 },
               },
             },
-          })),
-        addShadowingLog: (entry) =>
-          setState((prev) => ({
+          }));
+          void persistTraineeStateNow(next, `platform-task:${platformId}`);
+        },
+        addShadowingLog: (entry) => {
+          const next = commitStateLocally((prev) => ({
             ...prev,
             shadowingLogs: [{ ...entry, id: `sh-${Date.now()}` }, ...prev.shadowingLogs],
-          })),
-        toggleReverseShadowingCheck: (key) =>
-          setState((prev) => ({
+          }));
+          void persistTraineeStateNow(next, 'add-shadowing-log');
+        },
+        toggleReverseShadowingCheck: (key) => {
+          const next = commitStateLocally((prev) => ({
             ...prev,
             reverseShadowingChecks: {
               ...prev.reverseShadowingChecks,
               [key]: !prev.reverseShadowingChecks[key],
             },
-          })),
-        saveDay15ExamResult: (result) =>
-          setState((prev) => ({ ...prev, day15ExamResult: result })),
+          }));
+          void persistTraineeStateNow(next, `reverse-shadowing:${key}`);
+        },
+        saveDay15ExamResult: (result) => {
+          const next = commitStateLocally((prev) => ({ ...prev, day15ExamResult: result }));
+          void persistTraineeStateNow(next, 'save-day15-exam');
+        },
         syncStatus,
         cohortSyncError,
         progressSaveError,
@@ -1513,6 +1705,9 @@ export const LmsProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setTraineeUnlockedUpToModule,
         resetTraineeLessonBank,
         resetTraineeAccount,
+        fetchTraineeHistory,
+        restoreTraineeSnapshot,
+        applyTrainerManualRecovery,
         privateVideoUrls: adminState.privateVideoUrls,
         setPrivateVideoUrl: (videoId, url) =>
           setAdminState((prev) => ({

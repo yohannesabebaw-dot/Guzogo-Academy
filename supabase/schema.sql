@@ -1,6 +1,6 @@
 -- ============================================================================
 -- GuzoGo Academy — Supabase PostgreSQL Schema (Additive & Non-Destructive)
--- Primary database for users, trainee progress, and trainer CMS overrides.
+-- Primary database for users, trainee progress, history snapshots & CMS.
 -- ============================================================================
 
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
@@ -42,7 +42,19 @@ CREATE INDEX IF NOT EXISTS idx_trainee_progress_user_email
 CREATE INDEX IF NOT EXISTS idx_trainee_progress_last_active
   ON public.trainee_progress (last_active_at DESC);
 
--- 3. Shared Trainer Course & Question Bank CMS Overrides
+-- 3. Automatic Progress History Snapshots (Prevents Accidental Data Loss)
+CREATE TABLE IF NOT EXISTS public.trainee_progress_history (
+  id BIGSERIAL PRIMARY KEY,
+  user_email TEXT NOT NULL,
+  progress_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  reason TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_trainee_progress_history_email_created
+  ON public.trainee_progress_history (user_email, created_at DESC);
+
+-- 4. Shared Trainer Course & Question Bank CMS Overrides
 CREATE TABLE IF NOT EXISTS public.course_overrides (
   id TEXT PRIMARY KEY,
   content_type TEXT NOT NULL,
@@ -50,6 +62,32 @@ CREATE TABLE IF NOT EXISTS public.course_overrides (
   payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Enforce lowercase trimmed emails on users and trainee_progress before insert/update
+CREATE OR REPLACE FUNCTION public.normalize_email_column()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+BEGIN
+  IF TG_TABLE_NAME = 'users' THEN
+    NEW.email = lower(trim(NEW.email));
+  ELSIF TG_TABLE_NAME = 'trainee_progress' THEN
+    NEW.user_email = lower(trim(NEW.user_email));
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_users_normalize_email ON public.users;
+CREATE TRIGGER trg_users_normalize_email
+  BEFORE INSERT OR UPDATE ON public.users
+  FOR EACH ROW EXECUTE FUNCTION public.normalize_email_column();
+
+DROP TRIGGER IF EXISTS trg_trainee_progress_normalize_email ON public.trainee_progress;
+CREATE TRIGGER trg_trainee_progress_normalize_email
+  BEFORE INSERT OR UPDATE ON public.trainee_progress
+  FOR EACH ROW EXECUTE FUNCTION public.normalize_email_column();
 
 -- Keep updated_at current on row modifications (explicit empty search_path for security)
 CREATE OR REPLACE FUNCTION public.touch_updated_at()
@@ -78,6 +116,40 @@ CREATE TRIGGER trg_course_overrides_updated_at
   BEFORE UPDATE ON public.course_overrides
   FOR EACH ROW EXECUTE FUNCTION public.touch_updated_at();
 
+-- Automatically snapshot OLD.progress_json BEFORE any UPDATE or DELETE on trainee_progress
+CREATE OR REPLACE FUNCTION public.snapshot_trainee_progress_history()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  snapshot_reason TEXT;
+BEGIN
+  IF TG_OP = 'DELETE' THEN
+    snapshot_reason := 'Auto-snapshot before trainee row deletion';
+  ELSE
+    snapshot_reason := COALESCE(
+      NULLIF(NEW.progress_json->>'lastMutationReason', ''),
+      'Auto-snapshot before progress update'
+    );
+  END IF;
+
+  INSERT INTO public.trainee_progress_history (user_email, progress_json, reason, created_at)
+  VALUES (lower(trim(OLD.user_email)), OLD.progress_json, snapshot_reason, now());
+
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_trainee_progress_history_snapshot ON public.trainee_progress;
+CREATE TRIGGER trg_trainee_progress_history_snapshot
+  BEFORE UPDATE OR DELETE ON public.trainee_progress
+  FOR EACH ROW EXECUTE FUNCTION public.snapshot_trainee_progress_history();
+
 -- ============================================================================
 -- Non-Blocking Prototype Access Grants & RLS Policies
 --
@@ -88,10 +160,12 @@ CREATE TRIGGER trg_course_overrides_updated_at
 -- and trainer role claims so trainees can only read/write their own rows.
 -- ============================================================================
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
-GRANT ALL ON TABLE public.users, public.trainee_progress, public.course_overrides TO anon, authenticated;
+GRANT ALL ON TABLE public.users, public.trainee_progress, public.trainee_progress_history, public.course_overrides TO anon, authenticated;
+GRANT USAGE, SELECT ON SEQUENCE public.trainee_progress_history_id_seq TO anon, authenticated;
 
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.trainee_progress ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.trainee_progress_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.course_overrides ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "mvp_anon_users_all" ON public.users;
@@ -100,6 +174,10 @@ CREATE POLICY "mvp_anon_users_all" ON public.users
 
 DROP POLICY IF EXISTS "mvp_anon_trainee_progress_all" ON public.trainee_progress;
 CREATE POLICY "mvp_anon_trainee_progress_all" ON public.trainee_progress
+  FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS "mvp_anon_trainee_progress_history_all" ON public.trainee_progress_history;
+CREATE POLICY "mvp_anon_trainee_progress_history_all" ON public.trainee_progress_history
   FOR ALL TO anon, authenticated USING (true) WITH CHECK (true);
 
 DROP POLICY IF EXISTS "mvp_anon_course_overrides_all" ON public.course_overrides;

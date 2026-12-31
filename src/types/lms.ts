@@ -401,6 +401,16 @@ export interface LearnerState {
   trainerUnlockedUpToModule: number;
   activeModuleId: string;
   activePageId: string;
+  trainerRecoveredPageIds?: string[];
   lastActiveAt?: string;
+  lastMutationReason?: string;
   remoteSynced?: boolean;
+}
+
+export interface TraineeProgressHistoryEntry {
+  id: number;
+  userEmail: string;
+  progressJson: Partial<LearnerState>;
+  reason: string | null;
+  createdAt: string;
 }

@@ -46,20 +46,25 @@ export interface TraineeProgressMetrics {
 
 export function isLivePagePassed(st: LearnerState, page: LessonPage): boolean {
   const completedIds = Array.isArray(st.completedPageIds) ? st.completedPageIds : [];
+  const recoveredIds = Array.isArray(st.trainerRecoveredPageIds)
+    ? st.trainerRecoveredPageIds
+    : [];
+  const isRecovered = recoveredIds.includes(page.id) && completedIds.includes(page.id);
+
   if (page.quiz) {
     const prog = st.lessonProgress?.[page.id];
     const legacyAttempt = st.quizAttempts?.[page.id];
     const passedQuiz = prog ? Boolean(prog.passed) : Boolean(legacyAttempt?.passed);
-    if (!passedQuiz) return false;
+    if (!passedQuiz && !isRecovered) return false;
     const signOffId = page.quiz.requireTrainerPlatformSignOff;
-    if (signOffId && !st.platformAccounts?.[signOffId]?.trainerVerified) {
+    if (signOffId && !st.platformAccounts?.[signOffId]?.trainerVerified && !isRecovered) {
       return false;
     }
     return completedIds.includes(page.id);
   }
 
   if (page.showFinalExamEntry) {
-    return st.day15ExamResult?.passed === true;
+    return st.day15ExamResult?.passed === true || isRecovered;
   }
 
   return completedIds.includes(page.id);
@@ -183,7 +188,8 @@ export function computeTraineeProgressMetrics(
     (st.confirmedCompletionPages?.length || 0) > 0 ||
     (st.watchedVideoIds?.length || 0) > 0 ||
     (st.shadowingLogs?.length || 0) > 0 ||
-    Boolean(st.day15ExamResult);
+    Boolean(st.day15ExamResult) ||
+    (st.trainerRecoveredPageIds?.length || 0) > 0;
 
   const lastActiveAt = hasActivity && st.lastActiveAt ? st.lastActiveAt : null;
 

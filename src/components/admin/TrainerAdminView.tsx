@@ -13,6 +13,7 @@ import {
   Edit3,
   Eye,
   GraduationCap,
+  History,
   KeyRound,
   LayoutDashboard,
   Lock,
@@ -46,6 +47,7 @@ import {
   AdminRouteTab,
   LearnerState,
   ManagedUser,
+  TraineeProgressHistoryEntry,
   UserRole,
   UserStatus,
 } from '../../types/lms';
@@ -117,6 +119,9 @@ export const TrainerAdminView: React.FC = () => {
     setTraineeUnlockedUpToModule,
     resetTraineeLessonBank,
     resetTraineeAccount,
+    fetchTraineeHistory,
+    restoreTraineeSnapshot,
+    applyTrainerManualRecovery,
     liveModules,
     liveQuestionBanks,
   } = useLms();
@@ -192,11 +197,46 @@ export const TrainerAdminView: React.FC = () => {
   const [resetConfirmTarget, setResetConfirmTarget] = useState<ManagedUser | null>(null);
   const [isResettingSingle, setIsResettingSingle] = useState(false);
 
+  // Adjust / Restore Progress state inside Inspect drawer
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [recoveryTab, setRecoveryTab] = useState<'snapshots' | 'manual'>('snapshots');
+  const [historyEntries, setHistoryEntries] = useState<TraineeProgressHistoryEntry[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [snapshotConfirmEntry, setSnapshotConfirmEntry] =
+    useState<TraineeProgressHistoryEntry | null>(null);
+  const [isRestoringSnapshot, setIsRestoringSnapshot] = useState(false);
+  const [manualSelectedPageIds, setManualSelectedPageIds] = useState<string[]>([]);
+  const [manualReason, setManualReason] = useState('');
+  const [manualConfirmOpen, setManualConfirmOpen] = useState(false);
+  const [isApplyingManual, setIsApplyingManual] = useState(false);
+  const [recoveryFeedback, setRecoveryFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+
+  const loadDrawerHistory = async (emailInput: string) => {
+    setHistoryLoading(true);
+    setHistoryError(null);
+    const res = await fetchTraineeHistory(emailInput);
+    setHistoryLoading(false);
+    setHistoryEntries(res.entries);
+    if (!res.ok) {
+      setHistoryError(res.error || 'Could not load history snapshots.');
+    }
+  };
+
   const openInspectDrawer = (emailInput: string) => {
     const clean = normalizeEmail(emailInput);
     setDrawerTraineeEmail(clean);
     setExpandedAttemptKey(null);
+    setRecoveryOpen(false);
+    setRecoveryFeedback(null);
+    setManualReason('');
+    const current = progressMap.get(clean) || createDefaultLearnerState(clean);
+    setManualSelectedPageIds([...(current.completedPageIds || [])]);
     void loadSingleTraineeForInspect(clean);
+    void loadDrawerHistory(clean);
   };
 
   // Ensure selectedTraineeEmail stays valid if a user was deleted
@@ -1416,6 +1456,21 @@ export const TrainerAdminView: React.FC = () => {
               </div>
               <button
                 type="button"
+                onClick={() => {
+                  const nextOpen = !recoveryOpen;
+                  setRecoveryOpen(nextOpen);
+                  if (nextOpen) {
+                    setManualSelectedPageIds([...(drawerTrainee.completedPageIds || [])]);
+                    void loadDrawerHistory(drawerUser.email);
+                  }
+                }}
+                className="px-4 py-3 rounded-xl bg-brand-blue text-white text-sm font-bold hover:bg-brand-blue-dark inline-flex items-center gap-2 min-h-[46px]"
+              >
+                <History className="w-4 h-4 text-brand-yellow" />
+                <span>Adjust / Restore Progress</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setResetConfirmTarget(drawerUser)}
                 className="px-4 py-3 rounded-xl bg-white border border-brand-border text-sm font-bold text-brand-blue hover:bg-brand-yellow hover:border-brand-yellow inline-flex items-center gap-2 min-h-[46px]"
               >
@@ -1423,6 +1478,254 @@ export const TrainerAdminView: React.FC = () => {
                 <span>Reset This Trainee Only</span>
               </button>
             </div>
+
+            {recoveryFeedback && (
+              <div
+                role="status"
+                className={`rounded-xl p-3.5 text-xs font-bold border flex items-center justify-between gap-2 ${
+                  recoveryFeedback.ok
+                    ? 'bg-brand-yellow-soft border-brand-yellow text-brand-blue'
+                    : 'bg-brand-blue text-brand-yellow border-brand-blue'
+                }`}
+              >
+                <span>{recoveryFeedback.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setRecoveryFeedback(null)}
+                  className="underline text-[11px]"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {/* Confirmation-Guarded Trainer Adjust / Restore Progress Panel */}
+            {recoveryOpen && (
+              <div className="rounded-2xl border-2 border-brand-blue bg-white p-5 space-y-4 shadow-card">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-brand-border pb-3">
+                  <div>
+                    <h3 className="text-[17px] font-bold text-brand-blue flex items-center gap-2">
+                      <History className="w-4 h-4" />
+                      <span>Adjust / Restore Progress ({normalizeEmail(drawerUser.email)})</span>
+                    </h3>
+                    <p className="text-xs text-brand-muted mt-0.5">
+                      Restore an automatic Supabase history snapshot or manually recover modules/pages without inventing fake quiz scores.
+                    </p>
+                  </div>
+                  <div className="inline-flex p-1 rounded-xl bg-brand-blue-tint border border-brand-border gap-1">
+                    <button
+                      type="button"
+                      onClick={() => setRecoveryTab('snapshots')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                        recoveryTab === 'snapshots'
+                          ? 'bg-brand-blue text-white'
+                          : 'text-brand-muted hover:text-brand-blue'
+                      }`}
+                    >
+                      History Snapshots ({historyEntries.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRecoveryTab('manual');
+                        setManualSelectedPageIds([...(drawerTrainee.completedPageIds || [])]);
+                      }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold ${
+                        recoveryTab === 'manual'
+                          ? 'bg-brand-blue text-white'
+                          : 'text-brand-muted hover:text-brand-blue'
+                      }`}
+                    >
+                      Manual Page Recovery
+                    </button>
+                  </div>
+                </div>
+
+                {recoveryTab === 'snapshots' ? (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-brand-muted">
+                        Automatic BEFORE UPDATE / DELETE backups from trainee_progress_history
+                      </span>
+                      <button
+                        type="button"
+                        disabled={historyLoading}
+                        onClick={() => void loadDrawerHistory(drawerUser.email)}
+                        className="px-3 py-1 rounded-lg border border-brand-border text-xs font-bold text-brand-blue hover:bg-brand-blue-tint inline-flex items-center gap-1"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${historyLoading ? 'animate-spin' : ''}`} />
+                        <span>Refresh Snapshots</span>
+                      </button>
+                    </div>
+
+                    {historyError && (
+                      <div className="rounded-xl border border-brand-blue/25 bg-brand-blue-tint p-3 text-xs text-brand-blue">
+                        {historyError}
+                      </div>
+                    )}
+
+                    {historyLoading ? (
+                      <div className="py-4 text-xs text-brand-muted">Loading snapshots...</div>
+                    ) : historyEntries.length === 0 ? (
+                      <div className="rounded-xl border border-brand-border bg-brand-blue-tint/40 p-4 text-xs text-brand-muted">
+                        No backup snapshots recorded yet for {normalizeEmail(drawerUser.email)}. Every update/reset creates one automatically once the history trigger migration is active.
+                      </div>
+                    ) : (
+                      <div className="space-y-2 max-h-[260px] overflow-y-auto pr-1">
+                        {historyEntries.map((entry) => {
+                          const snapState = {
+                            ...createDefaultLearnerState(drawerUser.email, drawerUser),
+                            ...entry.progressJson,
+                            userEmail: normalizeEmail(drawerUser.email),
+                          };
+                          const snapMetrics = computeTraineeProgressMetrics(snapState, liveModules);
+                          return (
+                            <div
+                              key={entry.id}
+                              className="rounded-xl border border-brand-border bg-brand-blue-tint/30 p-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                            >
+                              <div className="space-y-0.5">
+                                <div className="font-bold text-brand-blue flex flex-wrap items-center gap-2">
+                                  <span>{formatDateTime(entry.createdAt)}</span>
+                                  <span className="px-2 py-0.5 rounded-full bg-brand-yellow text-brand-blue text-[11px]">
+                                    {snapMetrics.passedCount}/{snapMetrics.totalPages} passed · {snapMetrics.currentStepLabel}
+                                  </span>
+                                </div>
+                                <div className="text-brand-muted">
+                                  {entry.reason || 'Auto-snapshot before progress update'}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setSnapshotConfirmEntry(entry)}
+                                className="px-3.5 py-1.5 rounded-lg bg-brand-blue text-white font-bold hover:bg-brand-blue-dark shrink-0"
+                              >
+                                Restore Snapshot
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap gap-2">
+                      {[1, 2, 3, 4].map((upToMod) => (
+                        <button
+                          key={upToMod}
+                          type="button"
+                          onClick={() => {
+                            const ids = liveModules
+                              .filter((m) => m.number <= upToMod)
+                              .flatMap((m) => m.pages.map((p) => p.id));
+                            setManualSelectedPageIds((prev) =>
+                              Array.from(new Set([...prev, ...ids]))
+                            );
+                          }}
+                          className="px-3 py-1.5 rounded-lg border border-brand-border bg-brand-blue-tint/50 text-xs font-bold text-brand-blue hover:bg-brand-yellow"
+                        >
+                          Select Modules 1–{upToMod} Passed
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid sm:grid-cols-2 gap-2.5 max-h-[240px] overflow-y-auto pr-1">
+                      {liveModules.map((mod) => {
+                        const modPageIds = mod.pages.map((p) => p.id);
+                        const allModChecked = modPageIds.every((id) =>
+                          manualSelectedPageIds.includes(id)
+                        );
+                        return (
+                          <div
+                            key={mod.id}
+                            className="rounded-xl border border-brand-border p-3 space-y-2 text-xs"
+                          >
+                            <label className="flex items-center justify-between gap-2 font-bold text-brand-blue cursor-pointer">
+                              <span className="truncate">
+                                M{mod.number}: {mod.title}
+                              </span>
+                              <input
+                                type="checkbox"
+                                checked={allModChecked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setManualSelectedPageIds((prev) =>
+                                      Array.from(new Set([...prev, ...modPageIds]))
+                                    );
+                                  } else {
+                                    const setMod = new Set(modPageIds);
+                                    setManualSelectedPageIds((prev) =>
+                                      prev.filter((id) => !setMod.has(id))
+                                    );
+                                  }
+                                }}
+                                className="w-4 h-4 accent-brand-blue shrink-0"
+                              />
+                            </label>
+                            <div className="space-y-1 pl-1">
+                              {mod.pages.map((p) => (
+                                <label
+                                  key={p.id}
+                                  className="flex items-center gap-2 text-[11px] text-brand-ink cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={manualSelectedPageIds.includes(p.id)}
+                                    onChange={(e) => {
+                                      if (e.target.checked) {
+                                        setManualSelectedPageIds((prev) =>
+                                          Array.from(new Set([...prev, p.id]))
+                                        );
+                                      } else {
+                                        setManualSelectedPageIds((prev) =>
+                                          prev.filter((id) => id !== p.id)
+                                        );
+                                      }
+                                    }}
+                                    className="w-3.5 h-3.5 accent-brand-blue shrink-0"
+                                  />
+                                  <span className="truncate">
+                                    P{p.pageNumber}. {p.title}
+                                  </span>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-bold uppercase text-brand-blue">
+                        Required Recovery Note *
+                      </label>
+                      <input
+                        type="text"
+                        value={manualReason}
+                        onChange={(e) => setManualReason(e.target.value)}
+                        placeholder="Manual recovery after reload-revert bug"
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-brand-border text-sm"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                      <span className="text-xs text-brand-muted">
+                        Selected: <strong>{manualSelectedPageIds.length}</strong> pages (existing quiz attempts kept intact; zero fake scores added)
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!manualReason.trim() || manualSelectedPageIds.length === 0}
+                        onClick={() => setManualConfirmOpen(true)}
+                        className="px-4 py-2.5 rounded-xl bg-brand-yellow text-brand-blue text-xs font-bold hover:brightness-95 disabled:opacity-45 disabled:cursor-not-allowed"
+                      >
+                        Review &amp; Apply Recovery
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Top Drawer Location, Progress Bar, Avg Quiz & Last Active Strip */}
             {(() => {
@@ -1989,6 +2292,111 @@ export const TrainerAdminView: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* RESTORE SNAPSHOT CONFIRMATION MODAL */}
+      {snapshotConfirmEntry && drawerUser && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-brand-blue/45 backdrop-blur-[1px]">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-brand-border shadow-2xl p-6 space-y-4">
+            <h3 className="text-lg font-bold text-brand-blue">Restore Progress Snapshot?</h3>
+            <p className="text-sm text-brand-muted leading-relaxed">
+              This will restore snapshot <strong>#{snapshotConfirmEntry.id}</strong> (saved{' '}
+              <strong>{formatDateTime(snapshotConfirmEntry.createdAt)}</strong>) strictly for{' '}
+              <strong>{drawerUser.fullName}</strong> (
+              <span className="font-mono text-brand-blue">{normalizeEmail(drawerUser.email)}</span>
+              ). A backup of the current row will be saved automatically first.
+            </p>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isRestoringSnapshot}
+                onClick={() => setSnapshotConfirmEntry(null)}
+                className="px-4 py-2 rounded-xl border border-brand-border text-sm font-bold text-brand-blue"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isRestoringSnapshot}
+                onClick={async () => {
+                  setIsRestoringSnapshot(true);
+                  const res = await restoreTraineeSnapshot(
+                    normalizeEmail(drawerUser.email),
+                    snapshotConfirmEntry.progressJson,
+                    `Restored snapshot #${snapshotConfirmEntry.id} (${snapshotConfirmEntry.reason || 'auto-backup'})`
+                  );
+                  setIsRestoringSnapshot(false);
+                  setSnapshotConfirmEntry(null);
+                  setRecoveryFeedback({
+                    ok: res.ok,
+                    message: res.ok
+                      ? `Snapshot #${snapshotConfirmEntry.id} restored cleanly for ${normalizeEmail(drawerUser.email)}.`
+                      : res.message,
+                  });
+                  if (res.ok) void loadDrawerHistory(drawerUser.email);
+                }}
+                className="px-4 py-2 rounded-xl bg-brand-blue text-white text-sm font-bold hover:bg-brand-blue-dark disabled:opacity-50"
+              >
+                {isRestoringSnapshot ? 'Restoring...' : 'Confirm Restore'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MANUAL RECOVERY CONFIRMATION MODAL */}
+      {manualConfirmOpen && drawerUser && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-brand-blue/45 backdrop-blur-[1px]">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-brand-border shadow-2xl p-6 space-y-4">
+            <h3 className="text-lg font-bold text-brand-blue">Apply Manual Page Recovery?</h3>
+            <p className="text-sm text-brand-muted leading-relaxed">
+              This will mark <strong>{manualSelectedPageIds.length}</strong> selected pages completed
+              strictly for <strong>{drawerUser.fullName}</strong> (
+              <span className="font-mono text-brand-blue">{normalizeEmail(drawerUser.email)}</span>
+              ) without inventing any fake quiz attempt scores.
+            </p>
+            <div className="rounded-xl bg-brand-blue-tint p-3 text-xs text-brand-blue">
+              <strong>Reason:</strong> {manualReason.trim()}
+            </div>
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isApplyingManual}
+                onClick={() => setManualConfirmOpen(false)}
+                className="px-4 py-2 rounded-xl border border-brand-border text-sm font-bold text-brand-blue"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isApplyingManual}
+                onClick={async () => {
+                  setIsApplyingManual(true);
+                  const res = await applyTrainerManualRecovery(
+                    normalizeEmail(drawerUser.email),
+                    manualSelectedPageIds,
+                    manualReason.trim()
+                  );
+                  setIsApplyingManual(false);
+                  setManualConfirmOpen(false);
+                  setRecoveryFeedback({
+                    ok: res.ok,
+                    message: res.ok
+                      ? `Updated ${normalizeEmail(drawerUser.email)} cleanly (${manualReason.trim()}).`
+                      : res.message,
+                  });
+                  if (res.ok) {
+                    setManualReason('');
+                    void loadDrawerHistory(drawerUser.email);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-brand-yellow text-brand-blue text-sm font-bold hover:brightness-95 disabled:opacity-50"
+              >
+                {isApplyingManual ? 'Saving to Supabase...' : 'Confirm Recovery'}
+              </button>
+            </div>
           </div>
         </div>
       )}

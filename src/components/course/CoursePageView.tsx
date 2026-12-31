@@ -37,6 +37,7 @@ import { VideoLessonCard } from './VideoLessonCard';
 export const CoursePageView: React.FC = () => {
   const {
     state,
+    isSavingProgress,
     liveModules,
     imageUrlOverrides,
     isStrictLockedView,
@@ -829,10 +830,17 @@ export const CoursePageView: React.FC = () => {
               {!page.showFinalExamEntry && (
                 <button
                   type="button"
-                  onClick={() => markNonQuizPageCompleteAndContinue(mod.id, page.id)}
-                  className="px-6 py-3 rounded-xl bg-brand-yellow text-brand-blue text-[16px] font-bold inline-flex items-center gap-2 min-h-[48px]"
+                  disabled={isSavingProgress}
+                  onClick={() => void markNonQuizPageCompleteAndContinue(mod.id, page.id)}
+                  className="px-6 py-3 rounded-xl bg-brand-yellow text-brand-blue text-[16px] font-bold inline-flex items-center gap-2 min-h-[48px] disabled:opacity-60"
                 >
-                  <span>{nextPage ? 'Complete & Continue' : 'Open Certification'}</span>
+                  <span>
+                    {isSavingProgress
+                      ? 'Saving & Verifying...'
+                      : nextPage
+                      ? 'Complete & Continue'
+                      : 'Open Certification'}
+                  </span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               )}

@@ -22,6 +22,9 @@ export const LessonQuizGate: React.FC<LessonQuizGateProps> = ({
 }) => {
   const {
     state,
+    isSavingProgress,
+    progressSaveError,
+    retryProgressSave,
     liveQuestionBanks,
     confirmPageCompletedToggle,
     ensureActiveQuizDraw,
@@ -83,10 +86,10 @@ export const LessonQuizGate: React.FC<LessonQuizGateProps> = ({
     setAccordionOpen(true);
   };
 
-  const handleCompleteAndContinue = () => {
-    if (!allAnswered) return;
+  const handleCompleteAndContinue = async () => {
+    if (!allAnswered || isSavingProgress) return;
     const indices = drawnQuestions.map((_, idx) => selected[idx]);
-    submitPageQuizAttempt(moduleId, pageId, indices);
+    await submitPageQuizAttempt(moduleId, pageId, indices);
   };
 
   return (
@@ -229,23 +232,47 @@ export const LessonQuizGate: React.FC<LessonQuizGateProps> = ({
               ))}
 
               {/* Complete and Continue Button */}
+              {progressSaveError && (
+                <div
+                  role="alert"
+                  className="p-4 rounded-xl border border-brand-blue bg-brand-blue text-white text-sm flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div>
+                    <div className="font-bold text-brand-yellow">
+                      Save Failed — Results Were Not Lost
+                    </div>
+                    <div className="text-xs text-white/90 mt-0.5">{progressSaveError}</div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSavingProgress}
+                    onClick={() => void retryProgressSave()}
+                    className="px-4 py-2 rounded-lg bg-brand-yellow text-brand-blue text-xs font-bold hover:brightness-95"
+                  >
+                    {isSavingProgress ? 'Retrying...' : 'Retry Save'}
+                  </button>
+                </div>
+              )}
+
               <div className="pt-4 border-t border-brand-border flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <span className="text-sm text-brand-muted">
-                  {allAnswered
+                  {isSavingProgress
+                    ? 'Saving and verifying your answers with Supabase...'
+                    : allAnswered
                     ? `All ${drawnQuestions.length} questions answered. Submit to view your graded Results Review page.`
                     : `Answer all ${drawnQuestions.length} questions to activate Complete and Continue (${drawnQuestions.length - answeredCount} left).`}
                 </span>
                 <button
                   type="button"
-                  disabled={!allAnswered}
-                  onClick={handleCompleteAndContinue}
+                  disabled={!allAnswered || isSavingProgress}
+                  onClick={() => void handleCompleteAndContinue()}
                   className={`px-7 py-3.5 rounded-xl font-bold text-[16px] inline-flex items-center justify-center gap-2 transition-all min-h-[50px] ${
-                    allAnswered
+                    allAnswered && !isSavingProgress
                       ? 'bg-brand-yellow text-brand-blue hover:brightness-95 shadow-sm'
                       : 'bg-[#F2F2F7] text-[#9B9AB4] border border-[#DCDCE8] cursor-not-allowed'
                   }`}
                 >
-                  <span>Complete and Continue</span>
+                  <span>{isSavingProgress ? 'Saving & Verifying...' : 'Complete and Continue'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               </div>
